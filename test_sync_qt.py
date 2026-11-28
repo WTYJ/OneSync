@@ -1,0 +1,284 @@
+"""Headless unit tests for the Qt interface, models, and version backup helpers."""
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+try:
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+except ImportError:  # pragma: no cover - optional when testing engine with system Python
+    QApplication = None
+
+import sync_versions
+from sync_engine import Action, apply_sync, scan
+
+
+@unittest.skipIf(QApplication is None, "PySide6 is not installed in this Python environment")
+class SyncQtTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import sync_qt
+
+        cls.app = QApplication.instance() or sync_qt.create_application("light")
+
+    def setUp(self):
+        import sync_qt
+
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        sync_qt.apply_theme(self.app, "light")
+
+    def test_preview_filters_scoped_selection_and_sync_results(self):
+        import sync_qt
+
+        window = sync_qt.preview_window(self.base)
+        self.addCleanup(window.close)
+        window.show()
+        QApplication.processEvents()
+
+        self.assertEqual(window.model.rowCount(), 8)
+        self.assertEqual(window.proxy.rowCount(), 8)
+        self.assertTrue(window.home_button.isVisible())
+        self.assertTrue(window.clear_selection_button.isVisible())
+        self.assertFalse(hasattr(window, "only_visible_button"))
+        self.assertFalse(hasattr(window, "toggle_visible_button"))
+        # Top-right action buttons use uniform visible bordered styles with text labels.
+        for ctrl in (window.home_button, window.theme_button, window.log_button, window.versions_button):
+            self.assertNotEqual(ctrl.property("role"), "ghost")
+            self.assertTrue(ctrl.text())
+        self.assertTrue(window.pending_jump_button.isVisible())
+        self.assertIn("2 项待确认", window.pending_jump_button.text())
+        self.assertTrue(window.filter_buttons["relocated"].isVisible())
+        self.assertEqual(window.filter_buttons["relocated"]._count, 1)
+        self.assertTrue(window.align_button.isVisible())
+
+        # Header checkbox toggles only the currently visible rows under a category filter.
+        window.filter_buttons["left"].click()
+        self.assertEqual(window.proxy.rowCount(), 2)
+        self.assertTrue(window.clear_selection_button.isVisible())
+        self.assertEqual(window.table.horizontalHeader()._check_state, Qt.CheckState.Checked)
+        self.assertFalse(window.table.horizontalHeader()._check_pending)
+
+        window.table.horizontalHeader().toggle_visible_requested.emit()
+        self.assertEqual(sum(window.model.counts()[:2]), 4)
+        self.assertEqual(window.table.horizontalHeader()._check_state, Qt.CheckState.Unchecked)
+        window.table.horizontalHeader().toggle_visible_requested.emit()
+        self.assertEqual(sum(window.model.counts()[:2]), 6)
+        self.assertEqual(window.table.horizontalHeader()._check_state, Qt.CheckState.Checked)
+
+        # Clearing all selections while filtered keeps only-visible toggling clean.
+        window.clear_selection_button.click()
+        self.assertEqual(window.model.counts()[:2], (0, 0))
+        window.table.horizontalHeader().toggle_visible_requested.emit()
+        self.assertEqual(window.model.counts()[:2], (2, 0))
+        self.assertEqual(window.sync_button.text(), "确认同步 (2)")
+
+        # Reset restores default plan suggestions.
+        window.clear_filters_button.setVisible(False)
+        window.reset_button.click()
+        self.assertEqual(sum(window.model.counts()[:2]), 6)
+
+        # Clicking the pending badge jumps straight to unresolved rows; header checkbox stays interactive (pending).
+        window.pending_jump_button.click()
+        self.assertTrue(window.filter_buttons["pending"].isChecked())
+        self.assertEqual(window.proxy.rowCount(), 2)
+        header = window.table.horizontalHeader()
+        self.assertTrue(header._check_enabled)
+        self.assertTrue(header._check_pending)
+        with mock.patch.object(window, "_show_header_pending_menu") as open_pending_menu:
+            header.toggle_visible_requested.emit()
+        open_pending_menu.assert_called_once()
+
+        # Relocated filter shows only the relocated pair, searchable by either side's path.
+        window.filter_buttons["relocated"].click()
+        self.assertEqual(window.proxy.rowCount(), 1)
+        self.assertTrue(header._check_enabled)
+        self.assertTrue(header._check_pending)
+        # Batch resolving visible pending rows via set_rows_action resolves and checks them.
+        relocated_rows = window._visible_source_rows()
+        window.model.set_rows_action(relocated_rows, Action.ALIGN_RIGHT)
+        self.assertEqual(window.model.counts()[4], 1)
+        self.assertFalse(header._check_pending)
+        self.assertEqual(header._check_state, Qt.CheckState.Checked)
+        window.reset_button.click()
+
+        window.search.setText("归档/合同模板")
+        self.assertEqual(window.proxy.rowCount(), 1)
+        window.search.setText("合同模板.docx")
+        self.assertEqual(window.proxy.rowCount(), 1)
+
+        # Searching with no matches exposes the reset button and restores cleanly.
+        window.search.setText("不存在的文件")
+        self.assertEqual(window.proxy.rowCount(), 0)
+        self.assertTrue(window.clear_filters_button.isVisible())
+        window.clear_filters_button.click()
+        self.assertEqual(window.proxy.rowCount(), 8)
+        self.assertTrue(window.filter_buttons["all"].isChecked())
+
+        # Batch align resolves relocated rows; resolving remaining pending clears pending badge.
+        window.model.align_relocated(Action.ALIGN_RIGHT)
+        self.assertEqual(window.model.counts()[4], 1)
+        self.assertEqual(window.model.counts()[3], 1)
+        for row in range(window.model.rowCount()):
+            if window.model.needs_decision(row):
+                self.assertTrue(window.model.set_action(row, Action.LEFT_TO_RIGHT))
+        self.assertFalse(window.pending_jump_button.isVisible())
+
+        # Clearing selection on full view unchecks all; header checkbox re-checks all.
+        window.clear_selection_button.click()
+        self.assertEqual(window.model.counts()[:2], (0, 0))
+        self.assertEqual(window.model.counts()[4], 0)
+        window.table.horizontalHeader().toggle_visible_requested.emit()
+        to_right, to_left, _, _, moves = window.model.counts()
+        self.assertEqual(to_right + to_left + moves, 8)
+        window.reset_button.click()
+        self.assertEqual(window.model.counts()[3], 2)
+
+        # Directory subtree toggle unchecks only items in that directory.
+        window.folder_tree.directory_toggled.emit("品牌素材", False)
+        self.assertEqual(sum(window.model.counts()[:2]), 5)
+        self.assertEqual(
+            window.folder_tree.items_by_key[""].checkState(0),
+            Qt.CheckState.PartiallyChecked,
+        )
+
+        # Executing sync with aligned move populates result counts cleanly.
+        window.reset_button.click()
+        window.model.align_relocated(Action.ALIGN_RIGHT)
+        result = apply_sync(window.plan, window.model.actions(), window.backup_dir)
+        self.assertEqual((result.copied, result.moved), (6, 1))
+        window._sync_finished(result)
+        window._refresh_controls()
+        self.assertFalse(window.align_button.isVisible())
+        self.assertEqual(window.filter_buttons["all"]._count, 8)
+        self.assertEqual(window.filter_buttons["copied"]._count, 7)
+        self.assertEqual(window.filter_buttons["skipped"]._count, 1)
+        self.assertEqual(window.filter_buttons["review"]._count, 0)
+
+    def test_go_home_and_dark_mode_switching(self):
+        import qt_style
+        import sync_qt
+
+        window = sync_qt.preview_window(self.base)
+        self.addCleanup(window.close)
+        window.show()
+        QApplication.processEvents()
+
+        # Switch to dark mode and back to light mode dynamically.
+        window.set_theme_mode("dark", persist=False)
+        self.assertTrue(qt_style.T.is_dark)
+        self.assertEqual(window.theme_mode, "dark")
+        self.assertEqual(window.theme_button.text(), "深色模式")
+        window.set_theme_mode("light", persist=False)
+        self.assertFalse(qt_style.T.is_dark)
+        self.assertEqual(window.theme_mode, "light")
+        self.assertEqual(window.theme_button.text(), "浅色模式")
+
+        # Return to home resets folders, plan, preview state, and hides the home button.
+        self.assertTrue(window.home_button.isVisible())
+        window.home_button.click()
+        self.assertFalse(window.preview)
+        self.assertFalse(window.preview_badge.isVisible())
+        self.assertIsNone(window.plan)
+        self.assertIsNone(window.left_card.folder)
+        self.assertIsNone(window.right_card.folder)
+        self.assertTrue(window.left_card.pick_button.isEnabled())
+        self.assertFalse(window.home_button.isVisible())
+        self.assertEqual(window.empty_title.text(), "选择要比较的两个文件夹")
+
+    def test_folder_card_disabled_state_and_empty_cleanup_preserve_guide(self):
+        import sync_qt
+
+        window = sync_qt.SyncWindow(backup_dir=self.base / "backups")
+        self.addCleanup(window.close)
+        window.show()
+        QApplication.processEvents()
+
+        self.assertEqual(window.left_card.cursor().shape(), Qt.CursorShape.PointingHandCursor)
+        window.left_card.set_interactive(False)
+        self.assertEqual(window.left_card.cursor().shape(), Qt.CursorShape.ArrowCursor)
+        self.assertFalse(window.left_card.property("hovered"))
+        window.left_card.set_interactive(True)
+        self.assertEqual(window.left_card.cursor().shape(), Qt.CursorShape.PointingHandCursor)
+
+        with mock.patch.object(window, "_message") as popup:
+            window._cleanup_finished(2)
+        popup.assert_called_once()
+        self.assertNotIn("废纸篓", window.empty_help.full_text)
+
+    def test_nested_dialog_uses_rounded_scrim(self):
+        import sync_qt
+        from qt_style import RoundedDialog
+
+        window = sync_qt.SyncWindow()
+        self.addCleanup(window.close)
+        window.show()
+
+        parent_dialog = RoundedDialog(window, "外层弹窗")
+        self.addCleanup(parent_dialog.close)
+        parent_dialog.show()
+        QApplication.processEvents()
+        self.assertIsNotNone(parent_dialog._scrim)
+        self.assertFalse(parent_dialog._scrim._rounded)
+
+        child_dialog = RoundedDialog(parent_dialog, "内层弹窗")
+        self.addCleanup(child_dialog.close)
+        child_dialog.show()
+        QApplication.processEvents()
+        self.assertIsNotNone(child_dialog._scrim)
+        self.assertTrue(child_dialog._scrim._rounded)
+
+    def test_identical_scan_shows_verified_count(self):
+        import sync_qt
+
+        left, right = self.base / "a", self.base / "b"
+        left.mkdir()
+        right.mkdir()
+        (left / "same.txt").write_bytes(b"hello")
+        (right / "same.txt").write_bytes(b"hello")
+
+        window = sync_qt.SyncWindow(backup_dir=self.base / "backups")
+        self.addCleanup(window.close)
+        window.left_card.set_folder(left)
+        window.right_card.set_folder(right)
+        window._show_plan(scan(left, right, backup_dir=window.backup_dir))
+        self.assertEqual(window.empty_title.text(), "两处文件内容一致")
+        self.assertIn("1 个文件", window.empty_help.full_text)
+
+
+class SyncVersionsTests(unittest.TestCase):
+    def test_move_versions_to_trash_only_moves_completed_runs_in_custom_dir(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            completed = root / "run-20261126-a"
+            incomplete = root / "run-20261126-b"
+            other = root / "notes"
+            for folder in (completed, incomplete, other):
+                folder.mkdir()
+            (completed / ".complete").write_bytes(b"")
+
+            trashed = []
+
+            class DummySession:
+                def __enter__(self):
+                    return trashed.append
+
+                def __exit__(self, *args):
+                    return False
+
+            session_attr = "_mac_trash_session" if os.name != "nt" else "_windows_trash_session"
+            with mock.patch.object(sync_versions, session_attr, return_value=DummySession()):
+                count = sync_versions.move_versions_to_trash(root)
+
+            self.assertEqual(count, 1)
+            self.assertEqual(trashed, [completed])
+
+
+if __name__ == "__main__":
+    unittest.main()

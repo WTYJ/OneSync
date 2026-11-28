@@ -1,0 +1,1233 @@
+"""Compare and copy ordinary files between two local directory trees."""
+
+import ctypes
+import errno
+import hashlib
+import os
+import re
+import stat
+import sys
+import uuid
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from enum import Enum
+from functools import cache
+from pathlib import Path
+from typing import BinaryIO, Callable, Dict, Mapping, Optional, Tuple
+
+from scan_progress import ScanControl
+
+
+_BLOCK_SIZE = 1024 * 1024
+_TIME_TOLERANCE_NS = 2_000_000_000
+_TEMP_PREFIX = ".__oneclicksync-"
+_RESERVATION_PREFIX = _TEMP_PREFIX + "reservation-"
+_TRANSFER_PREFIX = _TEMP_PREFIX + "transfer-"
+_RECORD = "recovery.txt"
+_INCOMING = "incoming"
+_PREVIOUS = "previous"
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_RENAME_EXCLUSIVE = 0x00000004
+_RENAME_NOFOLLOW_ANY = 0x00000010
+_UNSUPPORTED = (errno.ENOTSUP, errno.EINVAL, errno.ENOSYS)
+_SYSTEM_NAMES = {
+    ".ds_store", ".fseventsd", ".spotlight-v100", ".temporaryitems",
+    ".trashes", "$recycle.bin", "desktop.ini", "system volume information",
+    "thumbs.db",
+}
+_DEVICE_NAMES = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])\Z")
+
+_Progress = Optional[Callable[[str], None]]
+_Identity = Tuple[int, int]
+_Signature = Tuple[int, int, int, int, int]
+_Parts = Tuple[str, ...]
+
+
+class Action(str, Enum):
+    LEFT_TO_RIGHT = "left_to_right"
+    RIGHT_TO_LEFT = "right_to_left"
+    ALIGN_RIGHT = "align_right"
+    ALIGN_LEFT = "align_left"
+    SKIP = "skip"
+
+
+class Outcome(str, Enum):
+    COPIED = "copied"
+    MOVED = "moved"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class FileSnapshot:
+    size: int
+    modified_ns: int
+    _parts: _Parts = field(repr=False)
+    _digest: bytes = field(repr=False)
+    _signature: _Signature = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Difference:
+    key: str
+    relative_path: str
+    left: Optional[FileSnapshot]
+    right: Optional[FileSnapshot]
+    suggested: Action
+    reason: str
+    allowed_actions: Tuple[Action, ...]
+    right_key: Optional[str] = None
+    right_relative_path: Optional[str] = None
+    duplicate_hint: str = ""
+
+    @property
+    def is_relocated(self) -> bool:
+        return self.right_relative_path is not None
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    left_root: Path
+    right_root: Path
+    differences: Tuple[Difference, ...]
+    identical_count: int
+    issues: Tuple[str, ...]
+    _left_id: _Identity = field(repr=False)
+    _right_id: _Identity = field(repr=False)
+    unverified_files: int = 0
+
+
+@dataclass(frozen=True)
+class FileResult:
+    key: str
+    outcome: Outcome
+    notes: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    copied: int
+    backed_up: int
+    errors: Tuple[str, ...]
+    files: Tuple[FileResult, ...] = ()
+    moved: int = 0
+
+
+@dataclass(frozen=True)
+class _Entry:
+    kind: str
+    file: Optional[FileSnapshot] = None
+    name: str = ""
+
+
+@dataclass
+class _TreeIndex:
+    root: Path
+    device: int
+    side: str
+    entries: Dict[str, _Entry] = field(default_factory=dict)
+    files: Dict[str, Tuple[Path, _Parts, _Signature]] = field(default_factory=dict)
+    issues: list = field(default_factory=list)
+    unverified_files: int = 0
+
+
+class _ScanReader:
+    def __init__(self, control: ScanControl):
+        self.control = control
+        self.buffer = memoryview(bytearray(_BLOCK_SIZE))
+        self.bytes_read = 0
+        self.windows_direct = None
+
+
+def _inform(progress: _Progress, message: str) -> None:
+    if progress is not None:
+        progress(message)
+
+
+def _identity(info: os.stat_result) -> _Identity:
+    return info.st_dev, info.st_ino
+
+
+def _signature(info: os.stat_result) -> _Signature:
+    # On newer Windows Python versions, lstat's legacy ctime is creation time,
+    # while fstat can report the real change time. Use the common field across both.
+    time_ns = info.st_ctime_ns
+    if os.name == "nt":
+        time_ns = getattr(info, "st_birthtime_ns", time_ns)
+    return (*_identity(info), info.st_size, info.st_mtime_ns, time_ns)
+
+
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _directory(path: Path, device: Optional[int] = None) -> os.stat_result:
+    info = path.lstat()
+    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"目录不再可用或是链接（{path}）")
+    if device is not None and info.st_dev != device:
+        raise OSError(f"路径位于不同的挂载设备（{path}）")
+    return info
+
+
+def _root(path: Path) -> Tuple[Path, _Identity]:
+    path = Path(path).expanduser().absolute()
+    _directory(path)
+    resolved = path.resolve(strict=True)
+    return resolved, _identity(_directory(resolved))
+
+
+def _check_root(path: Path, expected: _Identity) -> None:
+    if _identity(_directory(path)) != expected:
+        raise OSError(f"目录或设备已更换，请重新扫描（{path}）")
+
+
+def _name_key(name: str) -> str:
+    # Unicode case folding and normalization can merge separate names on exFAT.
+    return name.translate(_ASCII_LOWER)
+
+
+def _contains(parent: Path, child: Path) -> bool:
+    # Identity also detects macOS paths written with a different spelling.
+    if child.is_relative_to(parent):
+        return True
+    try:
+        parent_id = _identity(parent.stat())
+    except FileNotFoundError:
+        return False
+    if not parent_id[1]:
+        return False
+    for ancestor in (child, *child.parents):
+        try:
+            if _identity(ancestor.stat()) == parent_id:
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _overlap(left: Path, right: Path) -> bool:
+    return _contains(left, right) or _contains(right, left)
+
+
+def _backup_root(backup_dir: Path, left: Path, right: Path) -> Path:
+    backup_dir = Path(backup_dir).expanduser().absolute()
+    try:
+        _directory(backup_dir)
+    except FileNotFoundError:
+        pass
+    backup_dir = backup_dir.resolve()
+    if _overlap(backup_dir, left) or _overlap(backup_dir, right):
+        raise ValueError("旧版本目录必须与两个同步目录分开，互不包含。")
+    return backup_dir
+
+
+def _system_metadata(key: str) -> bool:
+    return key in _SYSTEM_NAMES or (key.startswith("._") and not key.startswith(_TEMP_PREFIX))
+
+
+def _path_problem(name: str) -> Optional[str]:
+    key = _name_key(name)
+    if _system_metadata(key):
+        return "已跳过系统文件"
+    if key.startswith(_TEMP_PREFIX):
+        return "发现未清理的同步临时文件，请检查"
+    if (
+        any(ord(ch) < 32 or 0xD800 <= ord(ch) <= 0xDFFF or ch in '<>:"/\\|?*' for ch in name)
+        or name.endswith((".", " "))
+        or _DEVICE_NAMES.fullmatch(key.split(".", 1)[0].rstrip(" "))
+    ):
+        return "文件名无法在 Windows 和 macOS 之间可靠复制"
+    return None
+
+
+@cache
+def _windows_open_and_close():
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    open_file.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    return open_file, close
+
+
+def _pin_windows_directory(path: Path, stack: ExitStack) -> None:
+    open_file, close = _windows_open_and_close()
+    # Allow other readers and writers, but deny renaming/deletion while the handle is held.
+    access = 0x0001 | 0x0080  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+    flags = 0x02000000 | 0x00200000  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    handle = open_file(str(path), access, 0x03, None, 3, flags, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    stack.callback(close, handle)
+
+
+def _open_windows_scan_file(path: Path, sequential: bool) -> Optional[int]:
+    from msvcrt import open_osfhandle
+
+    open_file, close = _windows_open_and_close()
+    flags = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
+    if sequential:
+        flags |= 0x08000000  # FILE_FLAG_SEQUENTIAL_SCAN
+    # GENERIC_READ, share read/write/delete, OPEN_EXISTING.
+    handle = open_file(str(path), 0x80000000, 0x07, None, 3, flags, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        if error in (1, 50, 87):  # The file provider does not support these flags.
+            return None
+        raise ctypes.WinError(error)
+    try:
+        return open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        close(handle)
+        raise
+
+
+@cache
+def _windows_set_file_time(loader):
+    from ctypes import wintypes
+
+    kernel = loader("kernel32", use_last_error=True)
+    set_time = kernel.SetFileTime
+    file_time_pointer = ctypes.POINTER(wintypes.FILETIME)
+    set_time.argtypes = [wintypes.HANDLE, file_time_pointer, file_time_pointer, file_time_pointer]
+    set_time.restype = wintypes.BOOL
+    return set_time
+
+
+def _set_windows_file_time(descriptor: int, modified_ns: int) -> None:
+    from ctypes import wintypes
+    from msvcrt import get_osfhandle
+
+    # FILETIME counts 100-nanosecond intervals since 1601-01-01 UTC.
+    ticks = modified_ns // 100 + 116_444_736_000_000_000
+    high, low = divmod(ticks, 1 << 32)
+    timestamp = wintypes.FILETIME(low, high)
+    set_time = _windows_set_file_time(ctypes.WinDLL)
+    value = ctypes.byref(timestamp)
+    if not set_time(get_osfhandle(descriptor), None, value, value):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+class _PinnedDirectory:
+    def __init__(self, path: Path, stack: ExitStack, parent=None):
+        self.path = path
+        self.fd = None
+        if os.name == "nt":
+            _pin_windows_directory(path, stack)
+            info = _directory(path)
+        else:
+            reference = path.name if parent is not None else path
+            parent_fd = parent.fd if parent is not None else None
+            self.fd = os.open(reference, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            stack.callback(os.close, self.fd)
+            info = os.fstat(self.fd)
+        self.identity = _identity(info)
+        if parent is not None and self.identity[0] != parent.identity[0]:
+            raise OSError(f"路径位于不同的挂载设备（{path}）")
+
+    def check(self) -> None:
+        _check_root(self.path, self.identity)
+
+    def file(self, name: str):
+        return _PinnedFile(self, name)
+
+    def names(self) -> list:
+        return os.listdir(self.fd if self.fd is not None else self.path)
+
+
+@dataclass(frozen=True)
+class _PinnedFile:
+    folder: _PinnedDirectory
+    name: str
+
+    def __str__(self) -> str:
+        return str(self.folder.path / self.name)
+
+    @property
+    def reference(self):
+        return self.name if self.folder.fd is not None else self.folder.path / self.name
+
+    def lstat(self) -> os.stat_result:
+        return os.stat(self.reference, dir_fd=self.folder.fd, follow_symlinks=False)
+
+    def open_fd(self, flags: int, mode: int = 0o600) -> int:
+        return os.open(self.reference, flags, mode, dir_fd=self.folder.fd)
+
+    def mkdir(self) -> None:
+        os.mkdir(self.reference, 0o700, dir_fd=self.folder.fd)
+
+    def unlink(self) -> None:
+        os.unlink(self.reference, dir_fd=self.folder.fd)
+
+    def rmdir(self) -> None:
+        os.rmdir(self.reference, dir_fd=self.folder.fd)
+
+    def set_modified(self, descriptor: int, modified_ns: int) -> None:
+        if os.name == "nt":
+            _set_windows_file_time(descriptor, modified_ns)
+        elif os.utime in os.supports_fd:
+            os.utime(descriptor, ns=(modified_ns, modified_ns))
+        else:
+            os.utime(self.reference, ns=(modified_ns, modified_ns), dir_fd=self.folder.fd, follow_symlinks=False)
+
+    def rename_to(self, destination) -> None:
+        os.rename(self.reference, destination.reference,
+                  src_dir_fd=self.folder.fd, dst_dir_fd=destination.folder.fd)
+
+
+def _windows_same_open_file(path: Path | _PinnedFile, signature: _Signature, change_time: int) -> bool:
+    # A Windows provider can return different identifiers for path and handle
+    # queries. Compare handles opened by the same API, without following links.
+    descriptor = _open_windows_scan_file(Path(str(path)), False)
+    if descriptor is None:
+        return False
+    try:
+        info = os.fstat(descriptor)
+        return (not _is_link(info) and stat.S_ISREG(info.st_mode)
+                and _signature(info) == signature and info.st_ctime_ns == change_time)
+    finally:
+        os.close(descriptor)
+
+
+def _read_file(
+    path: Path | _PinnedFile, expected: _Signature, output: Optional[BinaryIO] = None,
+    *, reader: Optional[_ScanReader] = None,
+) -> bytes:
+    digest = hashlib.sha256()
+    descriptor = None
+    sequential = reader is not None and expected[2] >= _BLOCK_SIZE
+    if isinstance(path, Path) and reader is not None and os.name == "nt":
+        descriptor = _open_windows_scan_file(path, sequential)
+        reader.windows_direct = descriptor is not None
+    if descriptor is None:
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        if reader is None or not nofollow:
+            info = path.lstat()
+            if _is_link(info) or not stat.S_ISREG(info.st_mode) or _signature(info) != expected:
+                raise OSError(f"文件已更改，请重新扫描（{path}）")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        flags |= nofollow | getattr(os, "O_NONBLOCK", 0)
+        if sequential:
+            flags |= getattr(os, "O_SEQUENTIAL", 0)
+        descriptor = path.open_fd(flags) if isinstance(path, _PinnedFile) else os.open(path, flags)
+    with os.fdopen(descriptor, "rb", buffering=-1 if reader is None else 0) as source:
+        info = os.fstat(source.fileno())
+        if _is_link(info) or not stat.S_ISREG(info.st_mode):
+            raise OSError(f"文件已更改，请重新扫描（{path}）")
+        opened_signature = _signature(info)
+        opened_ctime = info.st_ctime_ns
+        check_windows_identity = opened_signature != expected
+        if check_windows_identity:
+            if os.name != "nt" or opened_signature[2:] != expected[2:]:
+                raise OSError(f"文件已更改，打开时的大小或时间等信息不一致，请重新扫描（{path}）")
+            if not opened_signature[1] or not _windows_same_open_file(path, opened_signature, opened_ctime):
+                raise OSError(f"文件已更改，Windows 无法确认打开的文件与路径一致（{path}）")
+        if reader is None:
+            while block := source.read(_BLOCK_SIZE):
+                digest.update(block)
+                if output is not None:
+                    output.write(block)
+        else:
+            while reader.bytes_read < expected[2]:
+                reader.control.checkpoint()
+                length = source.readinto(reader.buffer[:min(_BLOCK_SIZE, expected[2] - reader.bytes_read)])
+                if not length:
+                    raise OSError(f"读取期间文件长度已更改（{path}）")
+                digest.update(reader.buffer[:length])
+                reader.bytes_read += length
+                reader.control.read_bytes(length)
+        info = os.fstat(source.fileno())
+        if (_is_link(info) or _signature(info) != opened_signature or info.st_ctime_ns != opened_ctime
+                or (check_windows_identity and not _windows_same_open_file(path, opened_signature, opened_ctime))):
+            raise OSError(f"读取期间文件已更改（{path}）")
+    info = path.lstat()
+    if _is_link(info) or _signature(info) != expected:
+        raise OSError(f"读取期间文件已更改（{path}）")
+    return digest.digest()
+
+
+def _reservations(folder: Path, names: list, issues: list, label: str) -> set:
+    reserved = set()
+    for name in names:
+        legacy = name.startswith(_RESERVATION_PREFIX)
+        if not legacy and not name.startswith(_TRANSFER_PREFIX):
+            continue
+        path = folder / name
+        try:
+            if not legacy:
+                _directory(path)
+            record_path = path if legacy else path / _RECORD
+            info = record_path.lstat()
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
+                raise ValueError("恢复记录不是普通文件")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(record_path, flags), "rb") as record:
+                contents = record.read(2048)
+            target_data, separator, staged_data = contents.partition(b"\n")
+            target = os.fsdecode(target_data)
+            if not target or target in (".", "..") or _path_problem(target):
+                raise ValueError("无法识别恢复记录")
+            if legacy:
+                staged = os.fsdecode(staged_data)
+                if not separator or not staged.startswith(_TEMP_PREFIX) or any(ch in staged for ch in "/\\\n\r\0"):
+                    raise ValueError("无法识别恢复记录")
+                candidates = ((staged, folder / staged),)
+            else:
+                candidates = ((f"{_INCOMING}（待写入的新副本）", path / _INCOMING),
+                              (f"{_PREVIOUS}（迁出的目标版本）", path / _PREVIOUS))
+            reserved.add(_name_key(target))
+            available = [description for description, candidate in candidates if candidate.is_file()]
+            copies = f"可检查 {'、'.join(available)}。" if available else "当前没有可用的临时副本。"
+            issues.append(
+                f"{label}/{target}：发现未完成的复制，已暂停该路径。恢复位置：{name}。{copies}"
+                "请核对原路径中的文件和恢复位置，再把恢复记录或整个恢复文件夹移到同步范围外，重新扫描。"
+            )
+        except (OSError, ValueError) as error:
+            issues.append(f"{label}/{name}：无法读取同步恢复记录（{error}）")
+    return reserved
+
+
+def _index(tree: _TreeIndex, progress: _Progress, control: ScanControl) -> None:
+    root, device, side = tree.root, tree.device, tree.side
+    index, issues = tree.entries, tree.issues
+    pending = [((), "")]
+    while pending:
+        control.checkpoint()
+        parts, prefix = pending.pop()
+        folder = root.joinpath(*parts)
+        label = "/".join(parts) or str(root)
+        location = f"{side} · {label}"
+        control.location(location)
+        _inform(progress, f"正在清点 {location}")
+        try:
+            current = root
+            for part in parts[:-1]:
+                current /= part
+                _directory(current, device)
+            info = _directory(folder, device)
+            with os.scandir(folder) as entries:
+                by_name: Dict[str, list] = {}
+                recovery_names = []
+                for entry in entries:
+                    control.checkpoint()
+                    key = _name_key(entry.name)
+                    if _system_metadata(key):
+                        continue
+                    if key.startswith((_RESERVATION_PREFIX, _TRANSFER_PREFIX)):
+                        recovery_names.append(entry.name)
+                    by_name.setdefault(key, []).append(entry.name)
+            if _identity(_directory(folder, device)) != _identity(info):
+                raise OSError("扫描期间目录已更换，请重新扫描")
+        except OSError as error:
+            if not parts:
+                raise
+            index[prefix] = _Entry("blocked")
+            issues.append(f"{side} {label}：无法读取目录（{error}）")
+            continue
+
+        reserved = _reservations(folder, recovery_names, issues, f"{side} {label}")
+        for name_key in reserved:
+            key = f"{prefix}/{name_key}" if prefix else name_key
+            index[key] = _Entry("blocked")
+        for name_key, names in by_name.items():
+            control.checkpoint()
+            key = f"{prefix}/{name_key}" if prefix else name_key
+            if name_key in reserved or name_key.startswith((_RESERVATION_PREFIX, _TRANSFER_PREFIX)):
+                continue
+            if len(names) > 1:
+                issues.append(f"{side} {label}：文件名冲突（{'、'.join(sorted(names))}）")
+                index[key] = _Entry("blocked")
+                continue
+            name = names[0]
+            child_parts = (*parts, name)
+            child_label = "/".join(child_parts)
+            problem = _path_problem(name)
+            path = folder / name
+            try:
+                if problem:
+                    raise OSError(problem)
+                info = path.lstat()
+                if _is_link(info) or info.st_dev != device:
+                    raise OSError("已跳过链接或不同设备的挂载点")
+                if stat.S_ISDIR(info.st_mode):
+                    index[key] = _Entry("directory", name=name)
+                    pending.append((child_parts, key))
+                elif stat.S_ISREG(info.st_mode):
+                    tree.files[key] = path, child_parts, _signature(info)
+                    control.found_file(info.st_size)
+                else:
+                    raise OSError("已跳过非普通文件")
+            except OSError as error:
+                index[key] = _Entry("blocked")
+                issues.append(f"{side} {child_label}：{error}")
+
+
+def _hash_files(tree: _TreeIndex, progress: _Progress, control: ScanControl) -> None:
+    reader = _ScanReader(control)
+    verified = 0
+    first_error = None
+    for key, (path, parts, signature) in tree.files.items():
+        control.checkpoint()
+        location = f"{tree.side} · {'/'.join(parts)}"
+        control.location(location)
+        _inform(progress, f"正在校验 {location}")
+        reader.bytes_read = 0
+        reader.windows_direct = None
+        size, modified_ns = signature[2:4]
+        try:
+            digest = _read_file(path, signature, reader=reader)
+            snapshot = FileSnapshot(size, modified_ns, parts, digest, signature)
+            tree.entries[key] = _Entry("file", snapshot, parts[-1])
+            verified += 1
+        except OSError as error:
+            tree.entries[key] = _Entry("blocked")
+            tree.unverified_files += 1
+            tree.issues.append(f"{location}：{error}")
+            if first_error is None:
+                first_error = str(error)
+        control.checked_file(size - reader.bytes_read, reader.windows_direct)
+    if tree.files and not verified:
+        raise OSError(f"{tree.side} 已清点的 {len(tree.files):,} 个文件均未通过读取校验，无法生成同步计划。"
+                      f"首个问题：{first_error}")
+    tree.files.clear()
+
+
+def _blocks_file(index: Dict[str, _Entry], key: str) -> bool:
+    final_entry = index.get(key)
+    if final_entry is not None:
+        return final_entry.kind != "file"
+    ancestor = key.rpartition("/")[0]
+    while ancestor:
+        entry = index.get(ancestor)
+        if entry is not None:
+            return entry.kind != "directory"
+        ancestor = ancestor.rpartition("/")[0]
+    return False
+
+
+def _native_name_conflict(root: Path, index: Dict[str, _Entry], key: str, parts: _Parts,
+                          missing_directories: set) -> bool:
+    # An APFS/NTFS lookup can resolve an alias we deliberately did not pair in the index.
+    folder = root
+    prefix = ""
+    for offset, (name_key, part) in enumerate(zip(key.split("/"), parts)):
+        prefix = f"{prefix}/{name_key}" if prefix else name_key
+        entry = index.get(prefix)
+        if entry is not None:
+            folder /= entry.name
+            continue
+        if prefix in missing_directories:
+            return False
+        try:
+            (folder / part).lstat()
+        except FileNotFoundError:
+            if offset < len(parts) - 1:
+                missing_directories.add(prefix)
+            return False
+        return True
+    return False
+
+
+def _difference(key: str, left: Optional[FileSnapshot], right: Optional[FileSnapshot]) -> Difference:
+    both = (Action.LEFT_TO_RIGHT, Action.RIGHT_TO_LEFT, Action.SKIP)
+    if left is None:
+        return Difference(key, "/".join(right._parts), left, right, Action.RIGHT_TO_LEFT,
+                          "仅在文件夹 ② 中存在，建议复制到文件夹 ①。", (Action.RIGHT_TO_LEFT, Action.SKIP))
+    label = "/".join(left._parts)
+    if right is None:
+        return Difference(key, label, left, right, Action.LEFT_TO_RIGHT,
+                          "仅在文件夹 ① 中存在，建议复制到文件夹 ②。", (Action.LEFT_TO_RIGHT, Action.SKIP))
+    delta = left.modified_ns - right.modified_ns
+    if abs(delta) <= _TIME_TOLERANCE_NS:
+        return Difference(key, label, left, right, Action.SKIP,
+                          "内容不同，修改时间接近。请选择保留哪侧。", both)
+    if delta > 0:
+        return Difference(key, label, left, right, Action.LEFT_TO_RIGHT,
+                          "内容不同，文件夹 ① 中的文件修改时间较晚，建议复制到文件夹 ②。", both)
+    return Difference(key, label, left, right, Action.RIGHT_TO_LEFT,
+                      "内容不同，文件夹 ② 中的文件修改时间较晚，建议复制到文件夹 ①。", both)
+
+
+def _scan_pair(pool, step, left: _TreeIndex, right: _TreeIndex, progress: _Progress, control: ScanControl) -> None:
+    def process(tree):
+        with control.worker():
+            step(tree, progress, control)
+
+    if pool is None:
+        process(left)
+        process(right)
+    else:
+        first = pool.submit(process, left)
+        second = pool.submit(process, right)
+        done, _ = wait((first, second), return_when=FIRST_EXCEPTION)
+        try:
+            for job in done:
+                job.result()
+        except BaseException:
+            control.cancel()
+            raise
+
+
+def _digest_paths(entries: Dict[str, _Entry]) -> Dict[bytes, list]:
+    by_digest: Dict[bytes, list] = {}
+    for entry in entries.values():
+        snapshot = entry.file
+        if snapshot is not None and snapshot.size > 0:
+            by_digest.setdefault(snapshot._digest, []).append("/".join(snapshot._parts))
+    for paths in by_digest.values():
+        paths.sort()
+    return by_digest
+
+
+def _pair_relocated_and_hints(
+    differences: list, left_entries: Dict[str, _Entry], right_entries: Dict[str, _Entry]
+) -> list:
+    left_only: Dict[bytes, list] = {}
+    right_only: Dict[bytes, list] = {}
+    for index, item in enumerate(differences):
+        if item.right is None and item.left is not None and item.left.size > 0:
+            left_only.setdefault(item.left._digest, []).append(index)
+        elif item.left is None and item.right is not None and item.right.size > 0:
+            right_only.setdefault(item.right._digest, []).append(index)
+
+    paired_indices = set()
+    relocated_by_left = {}
+    for digest, left_indices in left_only.items():
+        right_indices = right_only.get(digest)
+        if right_indices is not None and len(left_indices) == 1 and len(right_indices) == 1:
+            li, ri = left_indices[0], right_indices[0]
+            left_item, right_item = differences[li], differences[ri]
+            paired_indices.add(li)
+            paired_indices.add(ri)
+            relocated_by_left[li] = Difference(
+                key=left_item.key,
+                relative_path=left_item.relative_path,
+                left=left_item.left,
+                right=right_item.right,
+                suggested=Action.SKIP,
+                reason=(
+                    f"两侧文件内容一致，但存放路径不同：① {left_item.relative_path} ↔ ② {right_item.relative_path}。"
+                    "请选择以哪一侧的位置为准。"
+                ),
+                allowed_actions=(Action.ALIGN_RIGHT, Action.ALIGN_LEFT, Action.SKIP),
+                right_key=right_item.key,
+                right_relative_path=right_item.relative_path,
+            )
+
+    left_digests = _digest_paths(left_entries)
+    right_digests = _digest_paths(right_entries)
+    merged = []
+    for index, item in enumerate(differences):
+        if index in relocated_by_left:
+            merged.append(relocated_by_left[index])
+            continue
+        if index in paired_indices:
+            continue
+        if item.right is None and item.left is not None and item.left.size > 0:
+            matches = right_digests.get(item.left._digest)
+        elif item.left is None and item.right is not None and item.right.size > 0:
+            matches = left_digests.get(item.right._digest)
+        else:
+            matches = None
+        if matches:
+            preview = "、".join(matches[:2])
+            suffix = f" 等 {len(matches):,} 处" if len(matches) > 2 else ""
+            item = replace(item, duplicate_hint=f"另一侧其他路径已有相同内容：{preview}{suffix}")
+        merged.append(item)
+    return merged
+
+
+def _compare_indexes(left: _TreeIndex, right: _TreeIndex, keys: set, control: ScanControl):
+    left_index, right_index = left.entries, right.entries
+    missing_left, missing_right = set(), set()
+    issues = left.issues + right.issues
+    differences = []
+    identical = 0
+    for key in sorted(keys):
+        control.checkpoint()
+        control.compared_path()
+        left_file = left_index[key].file if key in left_index else None
+        right_file = right_index[key].file if key in right_index else None
+        if left_file and right_file:
+            if left_file._digest == right_file._digest:
+                identical += 1
+            else:
+                differences.append(_difference(key, left_file, right_file))
+            continue
+        if left_file is None and right_file is None:
+            continue
+        parts = (left_file or right_file)._parts
+        label = '/'.join(parts)
+        other, missing = (left, missing_left) if left_file is None else (right, missing_right)
+        if _blocks_file(other.entries, key):
+            issues.append(f"{label}：另一侧存在目录、链接或无法读取的同名路径。")
+            continue
+        try:
+            if _native_name_conflict(other.root, other.entries, key, parts, missing):
+                issues.append(f"{label}：另一侧的文件系统将该名称指向不同拼写的路径，请核对名称。")
+                continue
+        except OSError as error:
+            issues.append(f"{label}：无法确认另一侧的路径（{error}）")
+            continue
+        differences.append(_difference(key, left_file, right_file))
+    differences = _pair_relocated_and_hints(differences, left_index, right_index)
+    return differences, identical, issues
+
+
+def scan(
+    left: Path, right: Path, progress: _Progress = None, *, backup_dir: Optional[Path] = None,
+    control: Optional[ScanControl] = None,
+) -> ScanResult:
+    control = control if control is not None else ScanControl()
+    with control.worker():
+        left, left_id = _root(left)
+        right, right_id = _root(right)
+        if _overlap(left, right):
+            raise ValueError("请选择两个独立、不互相包含的目录。")
+        if backup_dir is not None:
+            _backup_root(backup_dir, left, right)
+
+    left_tree = _TreeIndex(left, left_id[0], "文件夹 ①")
+    right_tree = _TreeIndex(right, right_id[0], "文件夹 ②")
+    # Preserve serial order for the legacy callback and avoid competing reads on a single volume.
+    parallel = left_id[0] != right_id[0] and progress is None
+    with (ThreadPoolExecutor(max_workers=2) if parallel else nullcontext()) as pool:
+        _scan_pair(pool, _index, left_tree, right_tree, progress, control)
+        with control.worker():
+            file_keys = left_tree.files.keys() | right_tree.files.keys()
+            control.start_hashing(len(file_keys))
+        _scan_pair(pool, _hash_files, left_tree, right_tree, progress, control)
+
+    with control.worker():
+        control.start_comparing()
+        differences, identical, issues = _compare_indexes(left_tree, right_tree, file_keys, control)
+        control.checkpoint()
+        _check_root(left, left_id)
+        _check_root(right, right_id)
+        result = ScanResult(left, right, tuple(differences), identical, tuple(sorted(issues)), left_id, right_id,
+                            unverified_files=left_tree.unverified_files + right_tree.unverified_files)
+        control.finish()
+        return result
+
+
+def _destination_name(folder: _PinnedDirectory, name: str) -> str:
+    key = _name_key(name)
+    matches = [entry for entry in folder.names() if _name_key(entry) == key]
+    if len(matches) > 1:
+        raise OSError(f"发现同名路径冲突，请重新扫描（{folder.file(name)}）")
+    if matches:
+        return matches[0]
+    try:
+        folder.file(name).lstat()
+    except FileNotFoundError:
+        return name
+    raise OSError(f"文件系统将该名称指向不同拼写的路径（{folder.file(name)}）")
+
+
+@contextmanager
+def _pinned_file(root: Path, root_id: _Identity, parts: _Parts, make_parents: bool = False):
+    with ExitStack() as stack:
+        if os.name == "nt":
+            for ancestor in reversed(root.parents):
+                _pin_windows_directory(ancestor, stack)
+                _directory(ancestor)
+        folder = _PinnedDirectory(root, stack)
+        if folder.identity != root_id:
+            raise OSError(f"目录或设备已更换，请重新扫描（{root}）")
+        for part in parts[:-1]:
+            if make_parents:
+                part = _destination_name(folder, part)
+                try:
+                    folder.file(part).mkdir()
+                except FileExistsError:
+                    pass
+            folder = _PinnedDirectory(folder.path / part, stack, folder)
+        name = _destination_name(folder, parts[-1]) if make_parents else parts[-1]
+        yield folder.file(name)
+
+
+def _check_missing(path: _PinnedFile) -> None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise FileExistsError(f"目标已出现，请重新扫描（{path}）")
+
+
+def _verify(path: _PinnedFile, file: FileSnapshot) -> None:
+    if _read_file(path, file._signature) != file._digest:
+        raise OSError(f"文件内容已更改，请重新扫描（{path}）")
+
+
+_CREATE_FILE = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+
+
+def _write_copy(source: _PinnedFile, signature: _Signature, destination: _PinnedFile,
+                descriptor: int, expected_digest: Optional[bytes] = None) -> None:
+    with os.fdopen(descriptor, "wb") as output:
+        digest = _read_file(source, signature, output)
+        if expected_digest is not None and digest != expected_digest:
+            raise OSError(f"源文件内容已更改，请重新扫描（{source}）")
+        output.flush()
+        destination.set_modified(output.fileno(), signature[3])
+        os.fsync(output.fileno())
+    if _read_file(destination, _signature(destination.lstat())) != digest:
+        raise OSError(f"复制后的内容校验失败（{destination}）")
+
+
+def _staged_copy(source: _PinnedFile, snapshot: FileSnapshot, staged: _PinnedFile) -> None:
+    _write_copy(source, snapshot._signature, staged, staged.open_fd(_CREATE_FILE), snapshot._digest)
+
+
+@cache
+def _macos_rename():
+    rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    return rename
+
+
+def _rename_macos(staged: _PinnedFile, destination: _PinnedFile, flags: int) -> None:
+    rename = _macos_rename()
+    if rename(staged.folder.fd, os.fsencode(staged.name), destination.folder.fd,
+              os.fsencode(destination.name), flags) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+
+
+class _IncompleteCopy(OSError):
+    """The name was exclusively created, and may contain a partial copy."""
+
+
+def _publish_copy(staged: _PinnedFile, destination: _PinnedFile) -> None:
+    # Write only through the descriptor returned by exclusive creation, never replace the name.
+    info = staged.lstat()
+    if _is_link(info) or not stat.S_ISREG(info.st_mode):
+        raise OSError(f"无法安全提交非普通文件（{staged}）")
+    signature = _signature(info)
+    descriptor = destination.open_fd(_CREATE_FILE)
+    try:
+        _write_copy(staged, signature, destination, descriptor)
+    except OSError as error:
+        raise _IncompleteCopy(f"目标文件可能未写完，已保留恢复副本（{destination}，{error}）") from error
+
+
+def _commit_new(staged: _PinnedFile, destination: _PinnedFile) -> None:
+    if os.name == "nt":
+        # Windows rename fails if the destination already exists.
+        staged.rename_to(destination)
+        return
+    if sys.platform == "darwin":
+        for flags in (_RENAME_EXCLUSIVE | _RENAME_NOFOLLOW_ANY, _RENAME_EXCLUSIVE):
+            try:
+                _rename_macos(staged, destination, flags)
+                return
+            except OSError as error:
+                if error.errno not in _UNSUPPORTED:
+                    raise
+        _publish_copy(staged, destination)
+        return
+    os.link(staged.reference, destination.reference, follow_symlinks=False,
+            src_dir_fd=staged.folder.fd, dst_dir_fd=destination.folder.fd)
+
+
+def _flush_directory(path: Path | _PinnedDirectory, allow_unsupported: bool = False) -> None:
+    if os.name == "nt":
+        return
+    try:
+        if isinstance(path, _PinnedDirectory):
+            os.fsync(path.fd)
+        else:
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    except OSError as error:
+        if not allow_unsupported or error.errno not in _UNSUPPORTED:
+            raise
+
+
+def _verify_detached(file: _PinnedFile, snapshot: FileSnapshot) -> None:
+    # A move can change inode metadata, especially on exFAT. Check time, size and bytes.
+    info = file.lstat()
+    if (info.st_size != snapshot.size or info.st_mtime_ns != snapshot.modified_ns
+            or _read_file(file, _signature(info)) != snapshot._digest):
+        raise OSError("目标在提交前已被更改，请重新扫描。")
+
+
+@dataclass
+class _Transfer:
+    destination: _PinnedFile
+    folder: _PinnedDirectory
+    retain: bool = False
+
+    @property
+    def incoming(self) -> _PinnedFile:
+        return self.folder.file(_INCOMING)
+
+    @property
+    def previous(self) -> _PinnedFile:
+        return self.folder.file(_PREVIOUS)
+
+    def publish(self, target: Optional[FileSnapshot] = None) -> None:
+        self.retain = True
+        detached = False
+        try:
+            if target is not None:
+                _check_missing(self.previous)
+                self.destination.rename_to(self.previous)
+                detached = True
+                _flush_directory(self.folder, allow_unsupported=True)
+                _flush_directory(self.destination.folder, allow_unsupported=True)
+                _verify_detached(self.previous, target)
+            self.destination.folder.check()
+            _commit_new(self.incoming, self.destination)
+        except _IncompleteCopy:
+            raise
+        except OSError as error:
+            if detached:
+                try:
+                    self.destination.folder.check()
+                    _commit_new(self.previous, self.destination)
+                    _flush_directory(self.destination.folder, allow_unsupported=True)
+                except OSError as restore_error:
+                    raise OSError(f"{error} 已保留恢复副本（{self.folder.path}，{restore_error}）") from error
+                # Exclusive rename consumes the previous file. A copy fallback leaves it for recovery.
+                try:
+                    self.previous.lstat()
+                except FileNotFoundError:
+                    self.retain = False
+            else:
+                self.retain = False
+            raise
+
+    def finish(self, target: Optional[FileSnapshot] = None) -> None:
+        _flush_directory(self.destination.folder, allow_unsupported=True)
+        if target is not None:
+            _verify_detached(self.previous, target)
+            self.previous.unlink()
+        self.retain = False
+
+
+@contextmanager
+def _transfer(destination: _PinnedFile):
+    # A fixed name per destination makes acquiring the journal atomic across application instances.
+    key = hashlib.sha256(os.fsencode(_name_key(destination.name))).hexdigest()
+    directory = destination.folder.file(_TRANSFER_PREFIX + key)
+    destination.folder.check()
+    try:
+        directory.mkdir()
+    except FileExistsError as error:
+        raise OSError(f"目标正在同步或有待检查的恢复记录（{destination}）") from error
+    transfer = None
+    try:
+        with ExitStack() as stack:
+            path = destination.folder.path / directory.name
+            folder = _PinnedDirectory(path, stack, destination.folder)
+            transfer = _Transfer(destination, folder)
+            record = folder.file(_RECORD)
+            try:
+                with os.fdopen(record.open_fd(_CREATE_FILE), "wb") as handle:
+                    handle.write(os.fsencode(destination.name))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                _flush_directory(folder, allow_unsupported=True)
+                _flush_directory(destination.folder, allow_unsupported=True)
+                yield transfer
+            finally:
+                if not transfer.retain:
+                    for file in (transfer.incoming, record):
+                        try:
+                            file.unlink()
+                        except FileNotFoundError:
+                            pass
+    finally:
+        if transfer is None or not transfer.retain:
+            directory.rmdir()
+
+
+def _new_run(backup_dir: Path) -> Path:
+    missing = []
+    candidate = backup_dir
+    while not candidate.exists():
+        if candidate == candidate.parent:
+            raise FileNotFoundError(f"旧版本目录所在设备不可用（{candidate}）")
+        missing.append(candidate)
+        candidate = candidate.parent
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    _directory(backup_dir)
+    for folder in reversed(missing):
+        _flush_directory(folder.parent)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    run = backup_dir / f"run-{timestamp}-{uuid.uuid4().hex}"
+    run.mkdir()
+    _flush_directory(backup_dir)
+    return run
+
+
+def _backup(target: _PinnedFile, current: FileSnapshot, run: Path, target_side: str) -> None:
+    resolved, identity = _root(run)
+    with _pinned_file(resolved, identity, (target_side, *current._parts), make_parents=True) as archive:
+        with _transfer(archive) as transfer:
+            _staged_copy(target, current, transfer.incoming)
+            transfer.publish()
+            transfer.finish()
+        for folder in (archive.folder.path, *archive.folder.path.parents):
+            _flush_directory(folder)
+            if folder == resolved:
+                break
+
+
+def _check_unchanged(path: _PinnedFile, snapshot: FileSnapshot, message: str) -> None:
+    info = path.lstat()
+    if _is_link(info) or not stat.S_ISREG(info.st_mode) or _signature(info) != snapshot._signature:
+        raise OSError(f"{message}（{path}）")
+
+
+def _move_file(
+    moving_root: Path, moving_id: _Identity, moving_snapshot: FileSnapshot, target_parts: _Parts,
+    ref_root: Path, ref_id: _Identity, ref_snapshot: FileSnapshot,
+) -> tuple[Outcome, list[str]]:
+    outcome = Outcome.FAILED
+    notes = []
+    try:
+        with _pinned_file(ref_root, ref_id, ref_snapshot._parts) as ref_path:
+            _check_root(ref_root, ref_id)
+            ref_path.folder.check()
+            _check_unchanged(ref_path, ref_snapshot, "参考侧文件已更改，请重新扫描")
+        with (_pinned_file(moving_root, moving_id, moving_snapshot._parts) as current,
+              _pinned_file(moving_root, moving_id, target_parts, make_parents=True) as destination):
+            _check_root(moving_root, moving_id)
+            current.folder.check()
+            destination.folder.check()
+            _check_unchanged(current, moving_snapshot, "待移动的文件已更改，请重新扫描")
+            _check_missing(destination)
+            _commit_new(current, destination)
+            try:
+                remaining = current.lstat()
+            except FileNotFoundError:
+                remaining = None
+            if remaining is None:
+                outcome = Outcome.MOVED
+                _flush_directory(destination.folder, allow_unsupported=True)
+                _flush_directory(current.folder, allow_unsupported=True)
+            else:
+                # Copy/link fallback (e.g. macOS exFAT or Linux): verify destination before removing old path.
+                _verify_detached(destination, moving_snapshot)
+                _flush_directory(destination.folder, allow_unsupported=True)
+                if _is_link(remaining) or _signature(remaining) != moving_snapshot._signature:
+                    raise OSError(f"新位置已写入，但原位置文件已更改，已保留原路径供核对（{current}）")
+                current.unlink()
+                outcome = Outcome.MOVED
+                _flush_directory(current.folder, allow_unsupported=True)
+    except OSError as error:
+        notes.append(str(error))
+    return outcome, notes
+
+
+def apply_sync(
+    plan: ScanResult, actions: Mapping[str, Action], backup_dir: Path, progress: _Progress = None
+) -> SyncResult:
+    differences = {item.key: item for item in plan.differences}
+    for key, action in actions.items():
+        if key not in differences or not isinstance(action, Action):
+            raise ValueError(f"无效的同步操作（{key}）")
+        if action not in differences[key].allowed_actions:
+            raise ValueError(f"该文件不支持选择的同步方向（{differences[key].relative_path}）")
+    total = sum(action != Action.SKIP for action in actions.values())
+    if not total:
+        return SyncResult(0, 0, (), tuple(FileResult(item.key, Outcome.SKIPPED) for item in plan.differences))
+
+    backup_dir = _backup_root(backup_dir, plan.left_root, plan.right_root)
+
+    copied = backed_up = moved = 0
+    attempted = 0
+    errors = []
+    files = []
+    run = None
+    for item in plan.differences:
+        action = actions.get(item.key, Action.SKIP)
+        if action == Action.SKIP:
+            files.append(FileResult(item.key, Outcome.SKIPPED))
+            continue
+        attempted += 1
+        if action in (Action.ALIGN_RIGHT, Action.ALIGN_LEFT):
+            _inform(progress, f"正在整理位置 {attempted:,}/{total:,} · {item.relative_path}")
+            if action == Action.ALIGN_RIGHT:
+                outcome, notes = _move_file(
+                    plan.right_root, plan._right_id, item.right, item.left._parts,
+                    plan.left_root, plan._left_id, item.left,
+                )
+            else:
+                outcome, notes = _move_file(
+                    plan.left_root, plan._left_id, item.left, item.right._parts,
+                    plan.right_root, plan._right_id, item.right,
+                )
+            if outcome == Outcome.MOVED:
+                moved += 1
+            files.append(FileResult(item.key, outcome, tuple(notes)))
+            errors.extend(f"{item.relative_path}：{note}" for note in notes)
+            continue
+
+        _inform(progress, f"正在同步 {attempted:,}/{total:,} · {item.relative_path}")
+        if action == Action.LEFT_TO_RIGHT:
+            source_root, source_id, source = plan.left_root, plan._left_id, item.left
+            target_root, target_id, target, target_side = plan.right_root, plan._right_id, item.right, "right"
+        else:
+            source_root, source_id, source = plan.right_root, plan._right_id, item.right
+            target_root, target_id, target, target_side = plan.left_root, plan._left_id, item.left, "left"
+
+        outcome = Outcome.FAILED
+        notes = []
+        try:
+            target_parts = target._parts if target else source._parts
+            with (_pinned_file(source_root, source_id, source._parts) as source_path,
+                  _pinned_file(target_root, target_id, target_parts, make_parents=target is None) as destination,
+                  _transfer(destination) as transfer):
+                if target is None:
+                    _check_missing(destination)
+                else:
+                    _verify(destination, target)
+                _staged_copy(source_path, source, transfer.incoming)
+                if target is not None:
+                    if run is None:
+                        run = _new_run(backup_dir)
+                    _backup(destination, target, run, target_side)
+                    backed_up += 1
+                _check_root(source_root, source_id)
+                source_path.folder.check()
+                if _signature(source_path.lstat()) != source._signature:
+                    raise OSError(f"源文件已更改，请重新扫描（{source_path}）")
+                _check_root(target_root, target_id)
+                destination.folder.check()
+                if target is not None:
+                    _verify(destination, target)
+                transfer.publish(target)
+                copied += 1
+                outcome = Outcome.COPIED
+                transfer.finish(target)
+        except OSError as error:
+            notes.append(str(error))
+        files.append(FileResult(item.key, outcome, tuple(notes)))
+        errors.extend(f"{item.relative_path}：{note}" for note in notes)
+
+    if run is not None:
+        try:
+            marker = run / ".complete"
+            with marker.open("xb") as handle:
+                os.fsync(handle.fileno())
+            _flush_directory(run)
+        except OSError as error:
+            errors.append(f"无法标记旧版本归档已完成（{run}，{error}）")
+    return SyncResult(copied, backed_up, tuple(errors), tuple(files), moved=moved)

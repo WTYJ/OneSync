@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+/.venv/
+/dist/
+/同步旧版本/
+/日志/
+/settings.json
+/测试1/
+/测试2/
+/需求.md
+/Qt首次启动.png
+/Qt界面预览.png
