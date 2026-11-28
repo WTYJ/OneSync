@@ -251,6 +251,68 @@ class SyncQtTests(unittest.TestCase):
         self.assertEqual(window.empty_title.text(), "两处文件内容一致")
         self.assertIn("1 个文件", window.empty_help.full_text)
 
+    def test_cleanup_feedback_in_active_plan_theme_no_reentry_and_pending_folder(self):
+        import qt_folders
+        import sync_qt
+
+        window = sync_qt.preview_window(self.base)
+        self.addCleanup(window.close)
+        window.show()
+        QApplication.processEvents()
+
+        # Cleaning backups while viewing an active plan still notifies the user via dialog.
+        with mock.patch.object(window, "_message") as popup:
+            window._cleanup_finished(1)
+            window._refresh_controls()
+        popup.assert_called_once()
+        self.assertIn("1 批", popup.call_args.args[2])
+
+        with mock.patch.object(window, "_message") as popup_zero:
+            window._cleanup_finished(0)
+        popup_zero.assert_called_once()
+        self.assertIn("没有已完成", popup_zero.call_args.args[2])
+
+        # Switching from dark to system does not re-entrantly rebuild theme twice.
+        window.set_theme_mode("dark", persist=False)
+        real_apply = sync_qt.apply_theme
+        with mock.patch.object(sync_qt, "apply_theme", wraps=real_apply) as apply_spy:
+            window.set_theme_mode("system", persist=False)
+        self.assertEqual(apply_spy.call_count, 1)
+
+        # A folder containing only pending differences is flagged for amber pending rendering.
+        left, right = self.base / "p1", self.base / "p2"
+        (left / "待审").mkdir(parents=True)
+        (right / "待审").mkdir(parents=True)
+        (left / "待审" / "doc.txt").write_bytes(b"aaaa")
+        (right / "待审" / "doc.txt").write_bytes(b"bbbb")
+        ts = 1_700_000_000
+        os.utime(left / "待审" / "doc.txt", (ts, ts))
+        os.utime(right / "待审" / "doc.txt", (ts, ts))
+        window._show_plan(scan(left, right, backup_dir=window.backup_dir))
+        pending_item = window.folder_tree.items_by_key["待审"]
+        self.assertTrue(pending_item.data(0, qt_folders._PENDING_ROLE))
+        self.assertTrue(window.model.set_action(0, Action.LEFT_TO_RIGHT))
+        self.assertFalse(pending_item.data(0, qt_folders._PENDING_ROLE))
+
+        # configure_logging is idempotent and does not stack duplicate handlers.
+        import app_runtime
+
+        original_handlers = list(app_runtime.LOG.handlers)
+        original_configured = app_runtime._LOGGING_CONFIGURED
+        try:
+            app_runtime._LOGGING_CONFIGURED = False
+            with mock.patch.object(app_runtime, "LOG_FILE", self.base / "test.log"):
+                app_runtime.configure_logging()
+                handler_count = len(app_runtime.LOG.handlers)
+                app_runtime.configure_logging()
+                self.assertEqual(len(app_runtime.LOG.handlers), handler_count)
+        finally:
+            for h in list(app_runtime.LOG.handlers):
+                if h not in original_handlers:
+                    app_runtime.LOG.removeHandler(h)
+                    h.close()
+            app_runtime._LOGGING_CONFIGURED = original_configured
+
 
 class SyncVersionsTests(unittest.TestCase):
     def test_move_versions_to_trash_only_moves_completed_runs_in_custom_dir(self):

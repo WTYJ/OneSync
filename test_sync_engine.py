@@ -878,6 +878,34 @@ class SyncEngineTests(unittest.TestCase):
         self.assertFalse(old_right.exists())
         self.assertEqual((self.right / "A/B/video.mov").read_bytes(), b"video-payload")
 
+    @unittest.skipIf(os.name == "nt", "Windows uses an exclusive rename directly")
+    @mock.patch.object(sync_engine, "sys", SimpleNamespace(platform="darwin"))
+    @mock.patch.object(
+        sync_engine, "_rename_macos", side_effect=OSError(errno.ENOTSUP, "Unsupported")
+    )
+    def test_relocated_move_exfat_interruption_retains_recovery_and_blocks_rescan(self, _rename):
+        self.write_file(self.left, "A/B/video.mov", b"video-payload", BASE_TIME_NS)
+        old_right = self.write_file(self.right, "A/video.mov", b"video-payload", BASE_TIME_NS)
+        plan = scan(self.left, self.right)
+        (entry,) = plan.differences
+
+        def interrupted_publish(staged, destination):
+            with os.fdopen(destination.open_fd(sync_engine._CREATE_FILE), "wb") as handle:
+                handle.write(b"half")
+            raise sync_engine._IncompleteCopy("disk removed mid-copy")
+
+        with mock.patch.object(sync_engine, "_publish_copy", side_effect=interrupted_publish):
+            result = apply_sync(plan, {entry.key: Action.ALIGN_RIGHT}, self.backup)
+
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(result.errors)
+        self.assertEqual(old_right.read_bytes(), b"video-payload")
+        (recovery,) = (self.right / "A/B").glob(sync_engine._TRANSFER_PREFIX + "*")
+        self.assertEqual((recovery / "incoming").read_bytes(), b"video-payload")
+        rescan = scan(self.left, self.right)
+        self.assertTrue(any("未完成的复制" in issue for issue in rescan.issues))
+        self.assertFalse(any(d.key == "a/b/video.mov" for d in rescan.differences))
+
     def test_relocated_move_aborts_if_destination_appears_or_source_changes(self):
         self.write_file(self.left, "A/B/doc.txt", b"shared", BASE_TIME_NS)
         old_right = self.write_file(self.right, "A/doc.txt", b"shared", BASE_TIME_NS)

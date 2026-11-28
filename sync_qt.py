@@ -323,6 +323,9 @@ class SearchField(QLineEdit):
         self.setTextMargins(22, 0, 0, 0)
         self.setAccessibleName("搜索文件")
 
+    def sizeHint(self):
+        return QSize(196, 32)
+
     def refresh_theme(self):
         self.search_icon = interface_icon("search", 14, T.MUTED)
         self.update()
@@ -343,6 +346,10 @@ class PlanFilter(QSortFilterProxyModel):
         self.setSortRole(SORT_ROLE)
         self.setSortCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
 
+    @property
+    def is_filtered(self) -> bool:
+        return self.category != "all" or bool(self.query) or bool(self.folder_prefix)
+
     def filter_by(self, category, query, folder):
         if hasattr(self, "beginFilterChange"):
             self.beginFilterChange()
@@ -356,7 +363,7 @@ class PlanFilter(QSortFilterProxyModel):
             self.folder_prefix = f"{folder}/" if folder else ""
             self.invalidateRowsFilter()
 
-    def filterAcceptsRow(self, source_row, source_parent):
+    def matches_source_row(self, source_row: int) -> bool:
         model = self.sourceModel()
         entry = model.difference_at(source_row)
         if entry is None:
@@ -390,6 +397,9 @@ class PlanFilter(QSortFilterProxyModel):
             return result.outcome.value == self.category
         return True
 
+    def filterAcceptsRow(self, source_row, source_parent):
+        return self.matches_source_row(source_row)
+
 
 class SyncWindow(QMainWindow):
     def __init__(self, *, preview=False, backup_dir=VERSIONS_DIR, theme_mode=None):
@@ -401,6 +411,7 @@ class SyncWindow(QMainWindow):
         self.preview = preview
         self.backup_dir = Path(backup_dir)
         self.theme_mode = theme_mode if theme_mode is not None else load_theme_mode()
+        self._applying_theme = False
         self.plan = None
         self.plan_applied = False
         self.result = None
@@ -561,7 +572,10 @@ class SyncWindow(QMainWindow):
         toolbar.addStretch(1)
 
         self.search = SearchField()
-        self.search.setFixedSize(196, 32)
+        self.search.setFixedHeight(32)
+        self.search.setMinimumWidth(136)
+        self.search.setMaximumWidth(210)
+        self.search.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.find_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
         self.find_shortcut.activated.connect(self.search.setFocus)
         self.find_shortcut.activated.connect(self.search.selectAll)
@@ -843,16 +857,25 @@ class SyncWindow(QMainWindow):
         if persist and not self.preview:
             save_theme_mode(mode)
         app = QApplication.instance()
-        if app is not None:
-            apply_theme(app, mode)
+        self._applying_theme = True
+        try:
+            if app is not None:
+                apply_theme(app, mode)
+        finally:
+            self._applying_theme = False
         self._refresh_theme_assets()
 
     def _on_system_theme_changed(self, _scheme=None):
-        if self.theme_mode == "system":
-            app = QApplication.instance()
+        if self._applying_theme or self.theme_mode != "system":
+            return
+        app = QApplication.instance()
+        self._applying_theme = True
+        try:
             if app is not None:
                 apply_theme(app, "system")
-            self._refresh_theme_assets()
+        finally:
+            self._applying_theme = False
+        self._refresh_theme_assets()
 
     def _sync_theme_button(self):
         labels = {"system": "跟随系统", "light": "浅色模式", "dark": "深色模式"}
@@ -921,14 +944,19 @@ class SyncWindow(QMainWindow):
         self.left_card.pick_button.setFocus()
 
     def _visible_source_rows(self):
-        return [
-            self.proxy.mapToSource(self.proxy.index(row, 0)).row()
-            for row in range(self.proxy.rowCount())
-        ]
+        total = self.model.rowCount()
+        if not self.proxy.is_filtered:
+            return range(total)
+        matches = self.proxy.matches_source_row
+        return [row for row in range(total) if matches(row)]
 
-    def _visible_selection_counts(self):
+    def _visible_selection_counts(self, rows=None):
+        if rows is None and not self.proxy.is_filtered:
+            to_right, to_left, _, unresolved, moves = self.model.counts()
+            total = self.model.rowCount()
+            return to_right + to_left + moves, total - unresolved, unresolved
         checked = ready = pending = 0
-        for row in self._visible_source_rows():
+        for row in (self._visible_source_rows() if rows is None else rows):
             if self.model.needs_decision(row):
                 pending += 1
             else:
@@ -941,7 +969,7 @@ class SyncWindow(QMainWindow):
         if not self.model.editable:
             return
         rows = self._visible_source_rows()
-        checked, ready, pending = self._visible_selection_counts()
+        checked, ready, pending = self._visible_selection_counts(rows)
         if ready:
             self.model.set_rows_included(rows, checked < ready)
         elif pending:
@@ -1356,9 +1384,17 @@ class SyncWindow(QMainWindow):
             or bool(self.proxy.query)
             or bool(self.folder_tree.scope)
         )
-        visible_checked, visible_ready, visible_pending = (
-            self._visible_selection_counts() if has_differences else (0, 0, 0)
-        )
+        to_right, to_left, overwrites, unresolved, moves = self.model.counts()
+        copies = to_right + to_left
+        count = copies + moves
+        if not has_differences:
+            visible_checked = visible_ready = visible_pending = 0
+        elif not self.proxy.is_filtered:
+            visible_checked = count
+            visible_pending = unresolved
+            visible_ready = len(self.plan.differences) - unresolved
+        else:
+            visible_checked, visible_ready, visible_pending = self._visible_selection_counts()
 
         # Update table header checkbox to reflect currently visible rows (including all-pending views).
         header_pending = False
@@ -1391,9 +1427,6 @@ class SyncWindow(QMainWindow):
         self.footer_divider.setVisible(show_actions)
         self.progress.setVisible(busy)
 
-        to_right, to_left, overwrites, unresolved, moves = self.model.counts()
-        copies = to_right + to_left
-        count = copies + moves
         if self.plan_applied:
             self.sync_summary.setText(self.result_summary if self.result is not None else "同步中断")
             self.pending_jump_button.hide()
@@ -1609,19 +1642,16 @@ class SyncWindow(QMainWindow):
             )
 
     def _cleanup_finished(self, count):
-        message = f"已将 {count:,} 批备份移到系统废纸篓或回收站。"
+        message = f"已将 {count:,} 批备份移到系统废纸篓或回收站。" if count else "当前没有已完成的可清理备份批次。"
         LOG.info("清理备份完成 · %s", message)
-        if self.plan is None or not self.plan.differences:
-            if self.plan is None:
-                self._set_status(
-                    "两个文件夹已就绪，点击下方按钮开始扫描差异。" if self._ready()
-                    else "先扫描并核对差异，覆盖前会自动备份旧版本。"
-                )
-            else:
-                self._set_status(message)
-            self._message(self, "备份清理完成", message)
-        else:
+        if self.plan is None:
+            self._set_status(
+                "两个文件夹已就绪，点击下方按钮开始扫描差异。" if self._ready()
+                else "先扫描并核对差异，覆盖前会自动备份旧版本。"
+            )
+        elif not self.plan.differences or self.plan_applied:
             self._set_status(message)
+        self._message(self, "备份清理完成", message)
 
     def _cleanup_failed(self, error):
         self._set_status("备份清理未完成。")

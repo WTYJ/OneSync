@@ -11,10 +11,9 @@ from PySide6.QtWidgets import (
     QApplication, QDialog, QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget,
 )
 
-from app_runtime import APP_DATA_DIR
+from app_runtime import SETTINGS_FILE
 
 
-SETTINGS_FILE = APP_DATA_DIR / "settings.json"
 THEME_MODES = ("system", "light", "dark")
 
 

@@ -17,13 +17,19 @@ elif os.name == "nt":
 else:
     APP_DATA_DIR = Path.home() / ".local" / "share" / APP_NAME
 
+SETTINGS_FILE = APP_DATA_DIR / "settings.json"
 LOG_FILE = APP_DATA_DIR / "日志" / f"{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}.log"
 LOG = logging.getLogger("one_sync")
 LOG.addHandler(logging.NullHandler())
 LOG.propagate = False
+_LOGGING_CONFIGURED = False
 
 
 def configure_logging():
+    global _LOGGING_CONFIGURED
+    if _LOGGING_CONFIGURED:
+        return
+    _LOGGING_CONFIGURED = True
     LOG.setLevel(logging.INFO)
     formatter = logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s", datefmt="%H:%M:%S")
     if sys.stderr is not None:

@@ -922,23 +922,29 @@ def _publish_copy(staged: _PinnedFile, destination: _PinnedFile) -> None:
         raise _IncompleteCopy(f"目标文件可能未写完，已保留恢复副本（{destination}，{error}）") from error
 
 
-def _commit_new(staged: _PinnedFile, destination: _PinnedFile) -> None:
+def _try_atomic_new(staged: _PinnedFile, destination: _PinnedFile) -> bool:
+    """Atomically place `staged` at `destination` without overwriting; return False if unsupported."""
     if os.name == "nt":
         # Windows rename fails if the destination already exists.
         staged.rename_to(destination)
-        return
+        return True
     if sys.platform == "darwin":
         for flags in (_RENAME_EXCLUSIVE | _RENAME_NOFOLLOW_ANY, _RENAME_EXCLUSIVE):
             try:
                 _rename_macos(staged, destination, flags)
-                return
+                return True
             except OSError as error:
                 if error.errno not in _UNSUPPORTED:
                     raise
-        _publish_copy(staged, destination)
-        return
+        return False
     os.link(staged.reference, destination.reference, follow_symlinks=False,
             src_dir_fd=staged.folder.fd, dst_dir_fd=destination.folder.fd)
+    return True
+
+
+def _commit_new(staged: _PinnedFile, destination: _PinnedFile) -> None:
+    if not _try_atomic_new(staged, destination):
+        _publish_copy(staged, destination)
 
 
 def _flush_directory(path: Path | _PinnedDirectory, allow_unsupported: bool = False) -> None:
@@ -1068,11 +1074,11 @@ def _new_run(backup_dir: Path) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     _directory(backup_dir)
     for folder in reversed(missing):
-        _flush_directory(folder.parent)
+        _flush_directory(folder.parent, allow_unsupported=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run = backup_dir / f"run-{timestamp}-{uuid.uuid4().hex}"
     run.mkdir()
-    _flush_directory(backup_dir)
+    _flush_directory(backup_dir, allow_unsupported=True)
     return run
 
 
@@ -1084,7 +1090,7 @@ def _backup(target: _PinnedFile, current: FileSnapshot, run: Path, target_side: 
             transfer.publish()
             transfer.finish()
         for folder in (archive.folder.path, *archive.folder.path.parents):
-            _flush_directory(folder)
+            _flush_directory(folder, allow_unsupported=True)
             if folder == resolved:
                 break
 
@@ -1113,19 +1119,37 @@ def _move_file(
             destination.folder.check()
             _check_unchanged(current, moving_snapshot, "待移动的文件已更改，请重新扫描")
             _check_missing(destination)
-            _commit_new(current, destination)
-            try:
-                remaining = current.lstat()
-            except FileNotFoundError:
-                remaining = None
-            if remaining is None:
-                outcome = Outcome.MOVED
-                _flush_directory(destination.folder, allow_unsupported=True)
-                _flush_directory(current.folder, allow_unsupported=True)
+            if _try_atomic_new(current, destination):
+                try:
+                    remaining = current.lstat()
+                except FileNotFoundError:
+                    remaining = None
+                if remaining is None:
+                    outcome = Outcome.MOVED
+                    _flush_directory(destination.folder, allow_unsupported=True)
+                    _flush_directory(current.folder, allow_unsupported=True)
+                else:
+                    # Hardlink path (Linux): verify destination before removing old link.
+                    _verify_detached(destination, moving_snapshot)
+                    _flush_directory(destination.folder, allow_unsupported=True)
+                    if _is_link(remaining) or _signature(remaining) != moving_snapshot._signature:
+                        raise OSError(f"新位置已写入，但原位置文件已更改，已保留原路径供核对（{current}）")
+                    current.unlink()
+                    outcome = Outcome.MOVED
+                    _flush_directory(current.folder, allow_unsupported=True)
             else:
-                # Copy/link fallback (e.g. macOS exFAT or Linux): verify destination before removing old path.
-                _verify_detached(destination, moving_snapshot)
-                _flush_directory(destination.folder, allow_unsupported=True)
+                # Non-atomic fallback (e.g. macOS exFAT): protect destination with a transfer journal.
+                with _transfer(destination) as transfer:
+                    _check_unchanged(current, moving_snapshot, "待移动的文件已更改，请重新扫描")
+                    _check_missing(destination)
+                    _staged_copy(current, moving_snapshot, transfer.incoming)
+                    _check_root(moving_root, moving_id)
+                    current.folder.check()
+                    destination.folder.check()
+                    _check_unchanged(current, moving_snapshot, "待移动的文件已更改，请重新扫描")
+                    transfer.publish()
+                    transfer.finish()
+                remaining = current.lstat()
                 if _is_link(remaining) or _signature(remaining) != moving_snapshot._signature:
                     raise OSError(f"新位置已写入，但原位置文件已更改，已保留原路径供核对（{current}）")
                 current.unlink()
@@ -1227,7 +1251,7 @@ def apply_sync(
             marker = run / ".complete"
             with marker.open("xb") as handle:
                 os.fsync(handle.fileno())
-            _flush_directory(run)
+            _flush_directory(run, allow_unsupported=True)
         except OSError as error:
             errors.append(f"无法标记旧版本归档已完成（{run}，{error}）")
     return SyncResult(copied, backed_up, tuple(errors), tuple(files), moved=moved)

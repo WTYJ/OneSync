@@ -43,9 +43,8 @@
 2. 下载并解压 `OneSync-x.y.z-Windows-build-kit.zip`，双击 `build-windows.bat` 自动创建 `.venv`、安装打包依赖并生成 `dist/一键同步.exe`。
 
 ### 应用数据与备份位置
-- **打包版**：macOS 位于 `~/Library/Application Support/一键同步/`，Windows 位于 `%LOCALAPPDATA%\一键同步\`。
-- **源码版**：位于项目根目录。
-- 其中 `同步旧版本/` 存放覆盖前备份，`日志/` 按每次启动会话保存 UTF-8 日志。
+- **运行日志与界面设置**（`日志/`、`settings.json`）：统一保存在系统应用数据目录（macOS 位于 `~/Library/Application Support/一键同步/`，Windows 位于 `%LOCALAPPDATA%\一键同步\`）。
+- **覆盖旧版本备份**（`同步旧版本/`）：打包版位于上述系统应用数据目录，源码版位于项目根目录。
 
 ---
 

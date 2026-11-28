@@ -11,6 +11,9 @@ from PySide6.QtWidgets import (
 from qt_style import T, draw_chevron, draw_sync_checkbox, interface_icon
 
 
+_PENDING_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
 @dataclass
 class FolderSummary:
     path: str
@@ -99,7 +102,14 @@ class FolderNameDelegate(QStyledItemDelegate):
         painter.restore()
 
         enabled = bool(index.flags() & Qt.ItemFlag.ItemIsUserCheckable and styled.state & QStyle.StateFlag.State_Enabled)
-        draw_sync_checkbox(painter, indicator.center(), Qt.CheckState(state), enabled)
+        pending = bool(index.data(_PENDING_ROLE)) and bool(styled.state & QStyle.StateFlag.State_Enabled)
+        hovered = (
+            enabled
+            and isinstance(widget, FolderTree)
+            and widget.hovered_index.isValid()
+            and index.siblingAtColumn(0) == widget.hovered_index.siblingAtColumn(0)
+        )
+        draw_sync_checkbox(painter, indicator.center(), Qt.CheckState(state), enabled, hovered=hovered, pending=pending)
 
 
 class FolderCountDelegate(QStyledItemDelegate):
@@ -269,6 +279,7 @@ class FolderTree(QTreeWidget):
                 path = self.summaries[key].path or "查看整个同步计划"
                 if counts is None:
                     item.setData(0, Qt.ItemDataRole.CheckStateRole, None)
+                    item.setData(0, _PENDING_ROLE, False)
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                     item.setToolTip(0, path)
                     continue
@@ -289,11 +300,16 @@ class FolderTree(QTreeWidget):
                         state = Qt.CheckState.Checked
                     elif checked:
                         state = Qt.CheckState.PartiallyChecked
+                pending = self.summaries[key].total - ready
+                all_pending = ready == 0 and pending > 0
+                item.setData(0, _PENDING_ROLE, all_pending)
                 item.setFlags(flags)
                 item.setCheckState(0, state)
-                pending = self.summaries[key].total - ready
-                tip = f"{path}\n含子目录 · 已勾选 {checked:,} / 可勾选 {ready:,} 项"
-                item.setToolTip(0, tip + (f"，待确认 {pending:,} 项" if pending else ""))
+                if all_pending:
+                    item.setToolTip(0, f"{path}\n含子目录 · 共 {pending:,} 项待确认（选中目录后可在右侧统一选方向）")
+                else:
+                    tip = f"{path}\n含子目录 · 已勾选 {checked:,} / 可勾选 {ready:,} 项"
+                    item.setToolTip(0, tip + (f"，待确认 {pending:,} 项" if pending else ""))
         self.subtree_checks = counts
 
     def _item_changed(self, item, column):
