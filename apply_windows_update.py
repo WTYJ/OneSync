@@ -16,8 +16,8 @@ LEGACY_LAUNCHER_NAME = "启动一键同步.cmd"
 SUPPORTED_LAUNCHERS = (LAUNCHER_NAME, LEGACY_LAUNCHER_NAME)
 ENTRY_NAME = "sync_qt.py"
 APP_FILES = (
-    "app_runtime.py", "qt_diff.py", "qt_folders.py", "qt_style.py", "scan_progress.py",
-    "sync_engine.py", ENTRY_NAME, "sync_versions.py",
+    "app_runtime.py", "app_updater.py", "qt_diff.py", "qt_folders.py", "qt_style.py",
+    "scan_progress.py", "sync_engine.py", ENTRY_NAME, "sync_versions.py",
 )
 
 

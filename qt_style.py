@@ -681,6 +681,16 @@ QLabel[role="version"], QLabel[role="preview"] {{
 }}
 QLabel[role="version"] {{ color: {T.MUTED}; background: {T.BG_SURFACE}; border: 1px solid {T.BORDER_SUBTLE}; }}
 QLabel[role="preview"] {{ color: {T.ACCENT_TEXT}; background: {T.ACCENT_SOFT}; border: 1px solid {T.ACCENT_SOFT_BORDER}; }}
+QPushButton[role="versionBtn"] {{
+    color: {T.MUTED}; background: {T.BG_SURFACE}; border: 1px solid {T.BORDER_SUBTLE};
+    border-radius: 9px; padding: 1px 8px; font-size: 11px; font-weight: 600; min-height: 20px;
+}}
+QPushButton[role="versionBtn"]:hover {{
+    color: {T.ACCENT_TEXT}; background: {T.ACCENT_SOFT}; border-color: {T.ACCENT_SOFT_BORDER};
+}}
+QFrame[role="updateCard"] {{
+    background: {T.BG_SUBTLE}; border: 1px solid {T.BORDER_SUBTLE}; border-radius: 10px;
+}}
 QLabel[role="sideBadge1"], QLabel[role="sideBadge2"] {{
     border-radius: 5px; padding: 1px 6px; font-size: 11px; font-weight: 700;
 }}
@@ -1105,5 +1115,22 @@ def interface_icon(
         path.lineTo(20, 11)
         painter.drawPath(path)
         line((3, 18), (6.2, 11.2), (21.2, 11.2), (18.5, 18.5), (3, 18.5))
+    elif name == "download":
+        line((12, 4), (12, 15))
+        line((7.5, 11), (12, 15.5), (16.5, 11))
+        line((4.5, 16.5), (4.5, 19.5), (19.5, 19.5), (19.5, 16.5))
+    elif name == "external":
+        line((14, 4.5), (19.5, 4.5), (19.5, 10))
+        line((11, 13), (19.5, 4.5))
+        path = QPainterPath()
+        path.moveTo(11, 5.5)
+        path.lineTo(6.5, 5.5)
+        path.quadTo(4.5, 5.5, 4.5, 7.5)
+        path.lineTo(4.5, 17.5)
+        path.quadTo(4.5, 19.5, 6.5, 19.5)
+        path.lineTo(16.5, 19.5)
+        path.quadTo(18.5, 19.5, 18.5, 17.5)
+        path.lineTo(18.5, 13)
+        painter.drawPath(path)
     painter.end()
     return QIcon(pixmap)

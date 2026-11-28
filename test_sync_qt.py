@@ -49,9 +49,14 @@ class SyncQtTests(unittest.TestCase):
         self.assertFalse(hasattr(window, "only_visible_button"))
         self.assertFalse(hasattr(window, "toggle_visible_button"))
         # Top-right action buttons use uniform visible bordered styles with text labels.
-        for ctrl in (window.home_button, window.theme_button, window.log_button, window.versions_button):
+        for ctrl in (
+            window.home_button, window.theme_button, window.log_button,
+            window.versions_button, window.about_button,
+        ):
             self.assertNotEqual(ctrl.property("role"), "ghost")
             self.assertTrue(ctrl.text())
+        self.assertTrue(window.version_button.isVisible())
+        self.assertEqual(window.version_button.property("role"), "versionBtn")
         self.assertTrue(window.pending_jump_button.isVisible())
         self.assertIn("2 项待确认", window.pending_jump_button.text())
         self.assertTrue(window.filter_buttons["relocated"].isVisible())
@@ -312,6 +317,81 @@ class SyncQtTests(unittest.TestCase):
                     app_runtime.LOG.removeHandler(h)
                     h.close()
             app_runtime._LOGGING_CONFIGURED = original_configured
+
+    def test_about_dialog_update_states_and_windows_portable_flow(self):
+        import app_updater
+        import sync_qt
+
+        window = sync_qt.SyncWindow(backup_dir=self.base / "backups")
+        self.addCleanup(window.close)
+        window.show()
+        dialog = sync_qt.AboutDialog(window)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        QApplication.processEvents()
+
+        self.assertEqual(dialog._state, "idle")
+        self.assertEqual(dialog.check_button.text(), "检查更新")
+
+        # Up-to-date release transitions cleanly to "up_to_date".
+        same_release = app_updater.ReleaseInfo(
+            version=sync_qt.APP_VERSION, tag_name=f"v{sync_qt.APP_VERSION}", title=f"OneSync v{sync_qt.APP_VERSION}",
+            notes="", published_at="2026-11-28", html_url=sync_qt.APP_RELEASES_URL, assets=(),
+        )
+        dialog._on_check_completed(same_release, "")
+        self.assertEqual(dialog._state, "up_to_date")
+        self.assertIn("已是最新", dialog.status_title.full_text)
+
+        # Newer release with matched asset exposes release notes and download button.
+        newer = app_updater.ReleaseInfo(
+            version="9.9.9",
+            tag_name="v9.9.9",
+            title="OneSync v9.9.9",
+            notes="## OneSync v9.9.9\n\n### 更新内容\n- 修复问题并提升速度。\n",
+            published_at="2026-12-01",
+            html_url="https://github.com/WTYJ/OneSync/releases/tag/v9.9.9",
+            assets=(
+                app_updater.ReleaseAsset(
+                    name="OneSync-9.9.9-macOS-arm64.zip",
+                    download_url="https://github.com/WTYJ/OneSync/releases/download/v9.9.9/OneSync-9.9.9-macOS-arm64.zip",
+                    size=25_000_000,
+                    sha256="a" * 64,
+                ),
+                app_updater.ReleaseAsset(
+                    name="OneSync-9.9.9-Windows-x64-update.zip",
+                    download_url="https://github.com/WTYJ/OneSync/releases/download/v9.9.9/OneSync-9.9.9-Windows-x64-update.zip",
+                    size=68_000,
+                    sha256="b" * 64,
+                ),
+            ),
+        )
+        with mock.patch.object(sync_qt, "select_asset", return_value=(newer.assets[0], "download")):
+            dialog._on_check_completed(newer, "")
+        self.assertEqual(dialog._state, "available")
+        self.assertTrue(dialog.notes_box.isVisible())
+        self.assertIn("下载新版本", dialog.primary_action_button.text())
+
+        # Downloaded state shows SHA-256 verification and reveal button.
+        fake_zip = self.base / "OneSync-9.9.9-macOS-arm64.zip"
+        fake_zip.write_bytes(b"zip")
+        dialog._on_download_completed("downloaded", fake_zip, "")
+        self.assertEqual(dialog._state, "downloaded")
+        self.assertIn("SHA-256", dialog.status_title.full_text)
+
+        # Windows portable update mode shows "下载并更新" and transitions cleanly to "applied".
+        dialog._portable_launcher = self.base / "一键同步.exe"
+        with mock.patch.object(sync_qt, "select_asset", return_value=(newer.assets[1], "windows_portable_update")):
+            dialog._on_check_completed(newer, "")
+        self.assertIn("下载并更新", dialog.primary_action_button.text())
+        dialog._on_download_completed("applied", None, "")
+        self.assertEqual(dialog._state, "applied")
+        self.assertIn("重启", dialog.status_title.full_text)
+
+        # Error state shows clear message and fallback release link.
+        dialog._on_check_completed(None, "无法连接 GitHub")
+        self.assertEqual(dialog._state, "error")
+        self.assertIn("无法连接 GitHub", dialog.status_detail.full_text)
+        self.assertTrue(dialog.secondary_action_button.isVisible())
 
 
 class SyncVersionsTests(unittest.TestCase):

@@ -8,8 +8,19 @@ import sys
 
 
 APP_NAME = "一键同步"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
+APP_REPO = "WTYJ/OneSync"
+APP_REPO_URL = f"https://github.com/{APP_REPO}"
+APP_RELEASES_URL = f"{APP_REPO_URL}/releases"
 PACKAGED_RUN = getattr(sys, "frozen", False) or os.environ.get("ONESYNC_PORTABLE") == "1"
+
+
+def runtime_mode_label() -> str:
+    if getattr(sys, "frozen", False):
+        return "macOS 应用包" if sys.platform == "darwin" else "Windows 独立版"
+    if os.environ.get("ONESYNC_PORTABLE") == "1":
+        return "Windows 免安装版"
+    return "源码运行"
 if sys.platform == "darwin":
     APP_DATA_DIR = Path.home() / "Library" / "Application Support" / APP_NAME
 elif os.name == "nt":

@@ -1,0 +1,185 @@
+"""Unit tests for GitHub release checking, verified downloading, and Windows portable updates."""
+
+import hashlib
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+import unittest
+from unittest import mock
+from zipfile import ZipFile
+
+import app_updater
+
+
+class _FakeResponse:
+    def __init__(self, payload: bytes, *, headers=None, on_read=None):
+        self._stream = BytesIO(payload)
+        self.headers = headers if headers is not None else {"Content-Length": str(len(payload))}
+        self._on_read = on_read
+
+    def read(self, size=-1):
+        if self._on_read is not None:
+            self._on_read()
+        return self._stream.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class AppUpdaterTests(unittest.TestCase):
+    def test_version_comparison_handles_tags_padding_and_prereleases(self):
+        self.assertTrue(app_updater.is_newer_version("v1.3.2", "1.3.1"))
+        self.assertTrue(app_updater.is_newer_version("1.4", "1.3.9"))
+        self.assertTrue(app_updater.is_newer_version("1.3.1", "1.3.1-beta.1"))
+        self.assertFalse(app_updater.is_newer_version("v1.3.1", "1.3.1"))
+        self.assertFalse(app_updater.is_newer_version("1.3.0", "1.3.1"))
+        self.assertFalse(app_updater.is_newer_version("1.3.1-rc.1", "1.3.1"))
+
+    def test_parse_release_payload_extracts_api_and_body_digests_and_filters_http(self):
+        sha_mac = "a" * 64
+        sha_win = "b" * 64
+        payload = {
+            "tag_name": "v1.4.0",
+            "name": "OneSync v1.4.0",
+            "published_at": "2026-12-01T08:00:00Z",
+            "html_url": "https://github.com/WTYJ/OneSync/releases/tag/v1.4.0",
+            "body": (
+                "## OneSync v1.4.0\n\n"
+                "### 更新内容\n- 新增关于页与检查更新。\n\n"
+                "### 附件说明\n| 文件 | 说明 |\n\n"
+                "### SHA-256 校验值\n```text\n"
+                f"{sha_win}  OneSync-1.4.0-Windows-x64-update.zip\n"
+                "```\n"
+            ),
+            "assets": [
+                {
+                    "name": "OneSync-1.4.0-macOS-arm64.zip",
+                    "browser_download_url": "https://github.com/WTYJ/OneSync/releases/download/v1.4.0/OneSync-1.4.0-macOS-arm64.zip",
+                    "size": 30_000_000,
+                    "digest": f"sha256:{sha_mac.upper()}",
+                },
+                {
+                    "name": "OneSync-1.4.0-Windows-x64-update.zip",
+                    "browser_download_url": "https://github.com/WTYJ/OneSync/releases/download/v1.4.0/OneSync-1.4.0-Windows-x64-update.zip",
+                    "size": 68_000,
+                },
+                {
+                    "name": "OneSync-1.4.0-Windows-x64-portable.zip",
+                    "browser_download_url": "https://github.com/WTYJ/OneSync/releases/download/v1.4.0/OneSync-1.4.0-Windows-x64-portable.zip",
+                    "size": 29_000_000,
+                },
+                {
+                    "name": "insecure.zip",
+                    "browser_download_url": "http://example.com/insecure.zip",
+                    "size": 100,
+                },
+            ],
+        }
+        release = app_updater.parse_release_payload(payload)
+        self.assertEqual(release.version, "1.4.0")
+        self.assertEqual(release.published_at, "2026-12-01")
+        self.assertEqual(len(release.assets), 3)
+        by_name = {a.name: a for a in release.assets}
+        self.assertEqual(by_name["OneSync-1.4.0-macOS-arm64.zip"].sha256, sha_mac)
+        self.assertEqual(by_name["OneSync-1.4.0-Windows-x64-update.zip"].sha256, sha_win)
+        self.assertNotIn("附件说明", app_updater.format_release_notes(release.notes))
+        self.assertIn("新增关于页与检查更新", app_updater.format_release_notes(release.notes))
+
+        mac_asset, mac_mode = app_updater.select_asset(release, platform_name="darwin", portable=False, machine="arm64")
+        self.assertEqual((mac_asset.name, mac_mode), ("OneSync-1.4.0-macOS-arm64.zip", "download"))
+
+        win_upd, win_upd_mode = app_updater.select_asset(release, platform_name="win32", portable=True, machine="amd64")
+        self.assertEqual((win_upd.name, win_upd_mode), ("OneSync-1.4.0-Windows-x64-update.zip", "windows_portable_update"))
+
+        win_full, win_full_mode = app_updater.select_asset(release, platform_name="win32", portable=False, machine="amd64")
+        self.assertEqual((win_full.name, win_full_mode), ("OneSync-1.4.0-Windows-x64-portable.zip", "download"))
+
+        lin_asset, lin_mode = app_updater.select_asset(release, platform_name="linux", portable=False, machine="x86_64")
+        self.assertEqual((lin_asset, lin_mode), (None, "browser"))
+
+    def test_download_asset_verifies_sha256_caches_and_supports_cancel(self):
+        data = b"release-binary-payload" * 100
+        good_sha = hashlib.sha256(data).hexdigest()
+        asset = app_updater.ReleaseAsset(
+            name="OneSync-1.4.0-macOS-arm64.zip",
+            download_url="https://github.com/WTYJ/OneSync/releases/download/v1.4.0/OneSync-1.4.0-macOS-arm64.zip",
+            size=len(data),
+            sha256=good_sha,
+        )
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            ticks = []
+            with mock.patch.object(app_updater, "urlopen", return_value=_FakeResponse(data)) as fetch:
+                saved = app_updater.download_asset(asset, dest, progress=lambda d, t: ticks.append((d, t)))
+            self.assertEqual(saved, dest / asset.name)
+            self.assertEqual(saved.read_bytes(), data)
+            self.assertEqual(ticks[-1], (len(data), len(data)))
+            fetch.assert_called_once()
+
+            # Second download with identical SHA-256 reuses existing file without hitting the network.
+            with mock.patch.object(app_updater, "urlopen") as fetch_again:
+                reused = app_updater.download_asset(asset, dest)
+            self.assertEqual(reused, saved)
+            fetch_again.assert_not_called()
+
+            # Corrupted download fails SHA-256 verification and cleans up partial file.
+            bad_asset = app_updater.ReleaseAsset(asset.name, asset.download_url, len(data), sha256="0" * 64)
+            saved.unlink()
+            with mock.patch.object(app_updater, "urlopen", return_value=_FakeResponse(data)):
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    app_updater.download_asset(bad_asset, dest)
+            self.assertEqual(list(dest.iterdir()), [])
+
+            # Cancellation aborts cleanly and deletes the temporary .part file.
+            cancel = Event()
+            with mock.patch.object(
+                app_updater, "urlopen", return_value=_FakeResponse(data, on_read=cancel.set)
+            ):
+                with self.assertRaises(app_updater.UpdateCancelled):
+                    app_updater.download_asset(asset, dest, cancel_event=cancel)
+            self.assertEqual(list(dest.iterdir()), [])
+
+    def test_find_portable_launcher_and_apply_update_supports_new_modules_and_nested_releases(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "一键同步-Windows-x64"
+            app_dir = root / "app"
+            runtime = root / "runtime"
+            nested = app_dir / ".releases" / ("c" * 64)
+            for folder in (app_dir, runtime, nested):
+                folder.mkdir(parents=True)
+            launcher = root / "一键同步.exe"
+            launcher.write_bytes(b"launcher")
+            (app_dir / "sync_qt.py").write_text("print('v1')\n", encoding="utf-8")
+            (app_dir / "app_updater.py").write_text("# v1\n", encoding="utf-8")
+            (nested / "app_updater.py").write_text("# v2\n", encoding="utf-8")
+            (runtime / "python.exe").write_bytes(b"py")
+            (runtime / "python313._pth").write_text("python313.zip\n", encoding="utf-8")
+
+            # Works from both initial app/ and previously updated app/.releases/<id>/.
+            self.assertEqual(app_updater.find_portable_launcher(app_dir / "app_updater.py"), launcher.resolve())
+            self.assertEqual(app_updater.find_portable_launcher(nested / "app_updater.py"), launcher.resolve())
+
+            # Build an outer update zip containing program.zip with a brand-new extra module.
+            inner_buf = BytesIO()
+            with ZipFile(inner_buf, "w") as inner:
+                inner.writestr("app_runtime.py", "APP_VERSION = '1.4.0'\n")
+                inner.writestr("brand_new_module.py", "LABEL = 'v1.4.0-ok'\n")
+                inner.writestr("sync_qt.py", "import brand_new_module\nprint(brand_new_module.LABEL)\n")
+            update_zip = Path(tmp) / "OneSync-1.4.0-Windows-x64-update.zip"
+            with ZipFile(update_zip, "w") as outer:
+                outer.writestr("一键同步-Windows-x64-程序更新/program.zip", inner_buf.getvalue())
+                outer.writestr("一键同步-Windows-x64-程序更新/先看这里.txt", "notes")
+
+            app_updater.apply_windows_portable_update(update_zip, launcher)
+            output = subprocess.check_output([sys.executable, "-B", str(app_dir / "sync_qt.py")], text=True)
+            self.assertEqual(output.strip(), "v1.4.0-ok")
+
+
+if __name__ == "__main__":
+    unittest.main()
