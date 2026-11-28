@@ -8,7 +8,7 @@ import sys
 
 
 APP_NAME = "一键同步"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 PACKAGED_RUN = getattr(sys, "frozen", False) or os.environ.get("ONESYNC_PORTABLE") == "1"
 if sys.platform == "darwin":
     APP_DATA_DIR = Path.home() / "Library" / "Application Support" / APP_NAME
