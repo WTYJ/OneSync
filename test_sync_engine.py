@@ -900,11 +900,14 @@ class SyncEngineTests(unittest.TestCase):
         self.assertEqual(result.moved, 0)
         self.assertTrue(result.errors)
         self.assertEqual(old_right.read_bytes(), b"video-payload")
-        (recovery,) = (self.right / "A/B").glob(sync_engine._TRANSFER_PREFIX + "*")
-        self.assertEqual((recovery / "incoming").read_bytes(), b"video-payload")
+        (old_recovery,) = (self.right / "A").glob(sync_engine._TRANSFER_PREFIX + "*")
+        (new_recovery,) = (self.right / "A/B").glob(sync_engine._TRANSFER_PREFIX + "*")
+        self.assertEqual((new_recovery / "incoming").read_bytes(), b"video-payload")
+        self.assertIn(b"move\t", (old_recovery / sync_engine._RECORD).read_bytes())
+        self.assertIn(b"move\t", (new_recovery / sync_engine._RECORD).read_bytes())
         rescan = scan(self.left, self.right)
         self.assertTrue(any("未完成的复制" in issue for issue in rescan.issues))
-        self.assertFalse(any(d.key == "a/b/video.mov" for d in rescan.differences))
+        self.assertFalse(rescan.differences)
 
     def test_relocated_move_aborts_if_destination_appears_or_source_changes(self):
         self.write_file(self.left, "A/B/doc.txt", b"shared", BASE_TIME_NS)
@@ -945,6 +948,156 @@ class SyncEngineTests(unittest.TestCase):
         self.assertIn("a/logo.png", by_path["b/logo.png"].duplicate_hint)
         self.assertIn("d0/dup.bin", by_path["d1/dup.bin"].duplicate_hint)
         self.assertIn("d1/dup.bin", by_path["d0/dup.bin"].duplicate_hint)
+
+    def test_damaged_recovery_record_blocks_matching_path_or_entire_directory(self):
+        # Case 1: unreadable recovery.txt whose directory hash matches a partial target file.
+        self.write_file(self.left, "sub/partial.txt", b"good-source")
+        self.write_file(self.left, "sub/safe.txt", b"safe-sibling")
+        self.write_file(self.right, "sub/partial.txt", b"corrupt-half")
+        journal = self.right / "sub" / (sync_engine._TRANSFER_PREFIX + sync_engine._journal_key("partial.txt"))
+        journal.mkdir(parents=True)
+        (journal / sync_engine._RECORD).write_bytes(b"")  # corrupted empty record
+
+        plan = scan(self.left, self.right)
+        self.assertEqual([d.relative_path for d in plan.differences], ["sub/safe.txt"])
+        self.assertTrue(any("已根据记录名称暂停 sub/partial.txt" in issue for issue in plan.issues))
+
+        # Case 2: unidentifiable damaged record pauses the entire directory and subdirectories.
+        self.write_file(self.left, "other/ok.txt", b"other-ok")
+        self.write_file(self.left, "sub/nested/deep.txt", b"deep-file")
+        bad_journal = self.right / "sub" / (sync_engine._TRANSFER_PREFIX + "0" * 64)
+        bad_journal.mkdir()
+        (bad_journal / sync_engine._RECORD).write_bytes(b"corrupt")
+
+        plan2 = scan(self.left, self.right)
+        self.assertEqual([d.relative_path for d in plan2.differences], ["other/ok.txt"])
+        self.assertTrue(any("无法确定目标，已暂停此目录及子目录的同步" in issue for issue in plan2.issues))
+
+    def test_relocated_move_detects_same_size_same_mtime_edits_before_commit(self):
+        left = self.write_file(self.left, "A/B/doc.txt", b"AAAA", BASE_TIME_NS)
+        right = self.write_file(self.right, "A/doc.txt", b"AAAA", BASE_TIME_NS)
+        plan = scan(self.left, self.right)
+        (entry,) = plan.differences
+
+        # Same-size, same-mtime edit on the moving file before execution must be rejected.
+        self.write_file(self.right, "A/doc.txt", b"BBBB", BASE_TIME_NS)
+        result = apply_sync(plan, {entry.key: Action.ALIGN_RIGHT}, self.backup)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(result.errors)
+        self.assertFalse((self.right / "A/B/doc.txt").exists())
+        self.assertEqual(right.read_bytes(), b"BBBB")
+
+        # Same-size, same-mtime edit on the reference side must also abort and restore/preserve.
+        self.write_file(self.right, "A/doc.txt", b"AAAA", BASE_TIME_NS)
+        self.write_file(self.left, "A/B/doc.txt", b"CCCC", BASE_TIME_NS)
+        result2 = apply_sync(plan, {entry.key: Action.ALIGN_RIGHT}, self.backup)
+        self.assertEqual(result2.moved, 0)
+        self.assertTrue(result2.errors)
+        self.assertFalse((self.right / "A/B/doc.txt").exists())
+        self.assertEqual(left.read_bytes(), b"CCCC")
+        self.assertEqual(right.read_bytes(), b"AAAA")
+
+    def test_dot_underscore_user_directory_and_file_sync_while_appledouble_sidecars_are_skipped(self):
+        self.write_file(self.left, "._drafts/report.txt", b"user-draft")
+        self.write_file(self.left, "._notes.txt", b"ordinary-text-file-longer-than-26-bytes")
+        appledouble = b"\x00\x05\x16\x07\x00\x02\x00\x00" + b"\x00" * 32
+        self.write_file(self.left, "._photo.jpg", appledouble)
+
+        plan = scan(self.left, self.right)
+        paths = sorted(d.relative_path for d in plan.differences)
+        self.assertEqual(paths, ["._drafts/report.txt", "._notes.txt"])
+        result = apply_sync(plan, {d.key: d.suggested for d in plan.differences}, self.backup)
+        self.assertEqual((result.copied, result.errors), (2, ()))
+        self.assertEqual((self.right / "._drafts/report.txt").read_bytes(), b"user-draft")
+        self.assertEqual((self.right / "._notes.txt").read_bytes(), b"ordinary-text-file-longer-than-26-bytes")
+        self.assertFalse((self.right / "._photo.jpg").exists())
+
+    def test_backup_manifest_records_provenance_and_failed_backup_omits_complete_marker(self):
+        import json
+
+        self.write_file(self.left, "docs/a.txt", b"new-a", BASE_TIME_NS + TEN_SECONDS_NS)
+        self.write_file(self.right, "docs/a.txt", b"old-a", BASE_TIME_NS)
+        self.write_file(self.left, "docs/b.txt", b"new-b", BASE_TIME_NS + TEN_SECONDS_NS)
+        self.write_file(self.right, "docs/b.txt", b"old-b", BASE_TIME_NS)
+        plan = scan(self.left, self.right, backup_dir=self.backup)
+
+        # Clean run writes 清单.jsonl with run header + per-file provenance + .complete.
+        result = apply_sync(plan, {d.key: d.suggested for d in plan.differences}, self.backup)
+        self.assertEqual((result.copied, result.backed_up, result.errors), (2, 2, ()))
+        (run_dir,) = list(self.backup.glob("run-*"))
+        self.assertTrue((run_dir / ".complete").is_file())
+        lines = [json.loads(line) for line in (run_dir / sync_engine._MANIFEST).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(lines[0]["type"], "run")
+        self.assertEqual(lines[0]["left_root"], str(plan.left_root))
+        self.assertEqual(lines[0]["right_root"], str(plan.right_root))
+        by_rel = {item["relative_path"]: item for item in lines[1:]}
+        self.assertEqual(set(by_rel), {"docs/a.txt", "docs/b.txt"})
+        self.assertEqual(by_rel["docs/a.txt"]["side"], "right")
+        self.assertEqual(by_rel["docs/a.txt"]["backup_path"], "right/docs/a.txt")
+        self.assertEqual(by_rel["docs/a.txt"]["source_path"], str(plan.right_root / "docs/a.txt"))
+        self.assertEqual((run_dir / by_rel["docs/a.txt"]["backup_path"]).read_bytes(), b"old-a")
+
+        # If a backup write fails mid-batch, the run must NOT get a .complete marker.
+        self.write_file(self.left, "docs/a.txt", b"newer-a", BASE_TIME_NS + 2 * TEN_SECONDS_NS)
+        self.write_file(self.left, "docs/b.txt", b"newer-b", BASE_TIME_NS + 2 * TEN_SECONDS_NS)
+        plan2 = scan(self.left, self.right, backup_dir=self.backup)
+        real_backup = sync_engine._backup
+        calls = 0
+
+        def fail_second_backup(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated backup disk full")
+            return real_backup(*args, **kwargs)
+
+        with mock.patch.object(sync_engine, "_backup", side_effect=fail_second_backup):
+            result2 = apply_sync(plan2, {d.key: d.suggested for d in plan2.differences}, self.backup)
+        self.assertEqual((result2.copied, result2.backed_up), (1, 1))
+        self.assertTrue(any("未标记完成" in err for err in result2.errors))
+        new_runs = [p for p in self.backup.glob("run-*") if p != run_dir]
+        self.assertEqual(len(new_runs), 1)
+        self.assertFalse((new_runs[0] / ".complete").exists())
+
+    def test_large_same_folder_sync_avoids_quadratic_directory_enumeration(self):
+        count = 400
+        for i in range(count):
+            self.write_file(self.left, f"batch/f{i:03d}.txt", f"payload-{i}".encode())
+        plan = scan(self.left, self.right, backup_dir=self.backup)
+        self.assertEqual(len(plan.differences), count)
+
+        real_names = sync_engine._PinnedDirectory.names
+        enum_calls = 0
+
+        def counted_names(pinned):
+            nonlocal enum_calls
+            enum_calls += 1
+            return real_names(pinned)
+
+        with mock.patch.object(sync_engine._PinnedDirectory, "names", new=counted_names):
+            result = apply_sync(plan, {d.key: d.suggested for d in plan.differences}, self.backup)
+
+        self.assertEqual((result.copied, result.errors), (count, ()))
+        # Should enumerate each destination folder once rather than once per file.
+        self.assertLessEqual(enum_calls, 10)
+        self.assertEqual(len(list((self.right / "batch").iterdir())), count)
+
+        # A competing file created externally mid-run is still caught rather than overwritten.
+        self.write_file(self.left, "batch/z0.txt", b"new-z0")
+        self.write_file(self.left, "batch/z1.txt", b"new-z1")
+        plan2 = scan(self.left, self.right, backup_dir=self.backup)
+        publish_real = sync_engine._Transfer.publish
+
+        def sneak_external_file(transfer_self, target=None):
+            if transfer_self.destination.name == "z0.txt":
+                (self.right / "batch" / "z1.txt").write_bytes(b"external-z1")
+            return publish_real(transfer_self, target)
+
+        with mock.patch.object(sync_engine._Transfer, "publish", new=sneak_external_file):
+            result2 = apply_sync(plan2, {d.key: d.suggested for d in plan2.differences}, self.backup)
+        self.assertEqual(result2.copied, 1)
+        self.assertTrue(result2.errors)
+        self.assertEqual((self.right / "batch" / "z1.txt").read_bytes(), b"external-z1")
 
 
 if __name__ == "__main__":

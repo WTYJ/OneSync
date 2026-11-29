@@ -90,7 +90,11 @@ class SyncQtTests(unittest.TestCase):
         self.assertEqual(sum(window.model.counts()[:2]), 6)
 
         # Clicking the pending badge jumps straight to unresolved rows; header checkbox stays interactive (pending).
+        window.folder_tree.setCurrentItem(window.folder_tree.items_by_key["品牌素材"])
+        window.search.setText("没有匹配")
         window.pending_jump_button.click()
+        self.assertEqual(window.folder_tree.scope, "")
+        self.assertEqual(window.search.text(), "")
         self.assertTrue(window.filter_buttons["pending"].isChecked())
         self.assertEqual(window.proxy.rowCount(), 2)
         header = window.table.horizontalHeader()
@@ -166,6 +170,82 @@ class SyncQtTests(unittest.TestCase):
         self.assertEqual(window.filter_buttons["skipped"]._count, 1)
         self.assertEqual(window.filter_buttons["review"]._count, 0)
 
+    def test_relocated_scopes_include_both_parents_and_count_shared_ancestors_once(self):
+        import sync_qt
+
+        left, right = self.base / "left", self.base / "right"
+        (left / "Shared/Drafts").mkdir(parents=True)
+        (right / "Shared/Archive").mkdir(parents=True)
+        (left / "Shared/Drafts/notes.md").write_text("notes")
+        (right / "Shared/Archive/final.md").write_text("notes")
+        (left / "Shared/cover.md").write_text("cover")
+        (right / "Shared/Archive/front.md").write_text("cover")
+        (left / "Shared/extra.txt").write_text("extra")
+        window = sync_qt.SyncWindow(backup_dir=self.base / "backup")
+        self.addCleanup(window.close)
+        window.left_card.set_folder(left)
+        window.right_card.set_folder(right)
+        window._show_plan(scan(left, right, backup_dir=window.backup_dir))
+        tree = window.folder_tree
+        self.assertEqual(tree.summaries[""].total, 3)
+        self.assertEqual(tree.summaries["shared"].total, 3)
+        self.assertEqual(tree.summaries["shared"].direct, 2)
+        self.assertEqual(tree.summaries["shared/archive"].direct, 2)
+        self.assertEqual(tree.summaries["shared/drafts"].direct, 1)
+        tree.setCurrentItem(tree.items_by_key["shared/archive"])
+        self.assertEqual(window.proxy.rowCount(), 2)
+        self.assertEqual(window.filter_buttons["pending"]._count, 2)
+        self.assertEqual(window.model.relocated_counts(tree.scope), (2, 2))
+        window.model.align_relocated(Action.ALIGN_RIGHT, tree.scope)
+        self.assertEqual(tree.subtree_checks["shared"], (3, 3))
+        self.assertEqual(tree.subtree_checks["shared/archive"], (2, 2))
+        tree.items_by_key["shared/archive"].setCheckState(0, Qt.CheckState.Unchecked)
+        self.assertEqual(tree.subtree_checks["shared"], (1, 3))
+        self.assertEqual(tree.subtree_checks["shared/drafts"], (0, 1))
+        tree.items_by_key["shared/archive"].setCheckState(0, Qt.CheckState.Checked)
+        result = apply_sync(window.plan, window.model.actions(), window.backup_dir)
+        self.assertEqual((result.moved, result.copied, result.errors), (2, 1, ()))
+        window._sync_finished(result)
+        tree.setCurrentItem(tree.items_by_key["shared/archive"])
+        self.assertEqual(window.proxy.rowCount(), 2)
+        self.assertEqual(window.filter_buttons["copied"]._count, 2)
+        tree.setCurrentItem(tree.items_by_key["shared"])
+        self.assertEqual(window.filter_buttons["copied"]._count, 3)
+        for section in (1, 2):
+            self.assertIn("同步前", window.model.headerData(section, Qt.Orientation.Horizontal))
+        window._show_plan(scan(left, right, backup_dir=window.backup_dir))
+        self.assertNotIn("同步前", window.model.headerData(1, Qt.Orientation.Horizontal))
+
+    def test_qt69_filter_uses_legacy_invalidation(self):
+        import sync_qt
+
+        proxy = mock.Mock(spec=["beginFilterChange", "invalidateRowsFilter"])
+        sync_qt.PlanFilter.filter_by(proxy, "pending", " FiLe ", "Shared")
+        proxy.invalidateRowsFilter.assert_called_once()
+        self.assertEqual((proxy.category, proxy.query, proxy.folder_prefix), ("pending", "file", "Shared/"))
+
+    def test_about_dialog_can_be_released_while_update_check_is_running(self):
+        import sync_qt
+        from PySide6.QtCore import QEvent, QTimer
+
+        window = sync_qt.SyncWindow(backup_dir=self.base / "backups")
+        self.addCleanup(window.close)
+        window.show()
+
+        def start_and_close():
+            dialog = QApplication.activeModalWidget()
+            dialog.start_check()
+            dialog.reject()
+
+        with mock.patch.object(sync_qt, "Thread") as thread:
+            QTimer.singleShot(0, start_and_close)
+            window._show_about()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual(window.findChildren(sync_qt.AboutDialog), [])
+        with mock.patch.object(sync_qt, "fetch_latest_release", side_effect=OSError("offline")):
+            thread.call_args.kwargs["target"]()
+        QApplication.processEvents()
+
     def test_go_home_and_dark_mode_switching(self):
         import qt_style
         import sync_qt
@@ -185,9 +265,17 @@ class SyncQtTests(unittest.TestCase):
         self.assertEqual(window.theme_mode, "light")
         self.assertEqual(window.theme_button.text(), "浅色模式")
 
-        # Return to home resets folders, plan, preview state, and hides the home button.
+        # Return to home asks for confirmation before clearing plan and folders.
         self.assertTrue(window.home_button.isVisible())
-        window.home_button.click()
+        with mock.patch.object(window, "_message", return_value=False) as home_cancel:
+            window.home_button.click()
+        home_cancel.assert_called_once()
+        self.assertIsNotNone(window.plan)
+        self.assertTrue(window.home_button.isVisible())
+
+        with mock.patch.object(window, "_message", return_value=True) as home_ok:
+            window.home_button.click()
+        home_ok.assert_called_once()
         self.assertFalse(window.preview)
         self.assertFalse(window.preview_badge.isVisible())
         self.assertIsNone(window.plan)
@@ -250,11 +338,45 @@ class SyncQtTests(unittest.TestCase):
 
         window = sync_qt.SyncWindow(backup_dir=self.base / "backups")
         self.addCleanup(window.close)
+        self.assertEqual(window.setup_scan_button.text(), "选择文件夹 ①")
+        self.assertEqual(window.setup_scan_button.property("role"), "primary")
+        self.assertFalse(window.swap_button.isEnabled())
         window.left_card.set_folder(left)
-        window.right_card.set_folder(right)
+        self.assertEqual(window.setup_scan_button.text(), "选择文件夹 ②")
+        self.assertEqual(window.setup_scan_button.property("role"), "primarySide2")
+        self.assertTrue(window.swap_button.isEnabled())
+
+        # Swapping with one folder selected moves it cleanly from ① to ② and flips setup CTA back to ①.
+        window.swap_button.click()
+        self.assertIsNone(window.left_card.folder)
+        self.assertEqual(window.right_card.folder, left)
+        self.assertEqual(window.setup_scan_button.text(), "选择文件夹 ①")
+        self.assertEqual(window.setup_scan_button.property("role"), "primary")
+
+        # Swapping with both folders selected (before scan) swaps immediately without confirmation.
+        window.left_card.set_folder(right)
+        self.assertEqual((window.left_card.folder, window.right_card.folder), (right, left))
+        window.swap_button.click()
+        self.assertEqual((window.left_card.folder, window.right_card.folder), (left, right))
+        self.assertEqual(window.setup_scan_button.text(), "开始扫描差异")
+        self.assertEqual(window.setup_scan_button.property("role"), "primary")
+
         window._show_plan(scan(left, right, backup_dir=window.backup_dir))
         self.assertEqual(window.empty_title.text(), "两处文件内容一致")
         self.assertIn("1 个文件", window.empty_help.full_text)
+
+        # Swapping after a plan exists asks for confirmation to prevent accidental re-scan loss.
+        with mock.patch.object(window, "_message", return_value=False) as confirm_cancel:
+            window.swap_button.click()
+        confirm_cancel.assert_called_once()
+        self.assertIsNotNone(window.plan)
+        self.assertEqual((window.left_card.folder, window.right_card.folder), (left, right))
+
+        with mock.patch.object(window, "_message", return_value=True) as confirm_ok:
+            window.swap_button.click()
+        confirm_ok.assert_called_once()
+        self.assertIsNone(window.plan)
+        self.assertEqual((window.left_card.folder, window.right_card.folder), (right, left))
 
     def test_cleanup_feedback_in_active_plan_theme_no_reentry_and_pending_folder(self):
         import qt_folders
@@ -400,10 +522,15 @@ class SyncVersionsTests(unittest.TestCase):
             root = Path(tmp)
             completed = root / "run-20261126-a"
             incomplete = root / "run-20261126-b"
+            damaged_complete = root / "run-20261126-c"
             other = root / "notes"
-            for folder in (completed, incomplete, other):
+            for folder in (completed, incomplete, damaged_complete, other):
                 folder.mkdir()
             (completed / ".complete").write_bytes(b"")
+            (damaged_complete / ".complete").write_bytes(b"")
+            recovery = damaged_complete / "right" / "docs" / ".__oneclicksync-transfer-abc"
+            recovery.mkdir(parents=True)
+            (recovery / "recovery.txt").write_text("file.txt", encoding="utf-8")
 
             trashed = []
 

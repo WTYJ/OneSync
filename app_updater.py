@@ -25,6 +25,12 @@ from app_runtime import APP_DATA_DIR, APP_REPO, APP_VERSION
 _CHUNK_SIZE = 64 * 1024
 _VERSION_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)(.*)$")
 _BODY_SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\s+([^\s`]+)")
+_SHA256_RE = re.compile(r"[a-fA-F0-9]{64}")
+_ARCHITECTURES = {
+    "arm64": "arm64", "aarch64": "arm64", "x64": "x64", "x86_64": "x64",
+    "amd64": "x64", "x86": "x86", "i386": "x86", "i686": "x86", "armv7l": "armv7l",
+}
+_ARCH_RE = re.compile(r"(?<![a-z0-9])(" + "|".join(_ARCHITECTURES) + r")(?![a-z0-9])")
 _PORTABLE_LAUNCHERS = ("一键同步.exe", "启动一键同步.cmd")
 _REQUIRED_PROGRAM_FILES = {"sync_qt.py", "app_runtime.py"}
 
@@ -37,8 +43,12 @@ class UpdateCancelled(Exception):
 class ReleaseAsset:
     name: str
     download_url: str
-    size: int
+    size: Optional[int]
     sha256: str = ""
+
+    @property
+    def has_valid_sha256(self) -> bool:
+        return _SHA256_RE.fullmatch(self.sha256) is not None
 
 
 @dataclass(frozen=True)
@@ -74,7 +84,9 @@ def is_newer_version(candidate: str, current: str = APP_VERSION) -> bool:
     return curr_pre and not cand_pre
 
 
-def format_size(size: int) -> str:
+def format_size(size: Optional[int]) -> str:
+    if size is None:
+        return "大小未知"
     if size < 1024:
         return f"{size:,} B"
     value = float(size)
@@ -130,7 +142,7 @@ def parse_release_payload(payload: dict) -> ReleaseInfo:
     for item in payload.get("assets") or ():
         name = str(item.get("name") or "").strip()
         url = str(item.get("browser_download_url") or "").strip()
-        size = int(item.get("size") or 0)
+        size = int(item["size"]) if item.get("size") is not None else None
         if not name or not url.startswith("https://"):
             continue
         digest_field = str(item.get("digest") or "").strip()
@@ -189,37 +201,49 @@ def select_asset(
     """Choose the best release asset and update mode for the current environment."""
     plat = platform_name if platform_name is not None else sys.platform
     is_portable = (os.environ.get("ONESYNC_PORTABLE") == "1") if portable is None else portable
-    arch = (machine if machine is not None else platform.machine()).lower()
+    machine_name = (machine if machine is not None else platform.machine()).lower()
+    arch = _ARCHITECTURES.get(machine_name, machine_name)
+    candidates = []
+    for asset in release.assets:
+        name = asset.name.lower()
+        if asset.sha256 and not asset.has_valid_sha256:
+            continue
+        architectures = {_ARCHITECTURES[token] for token in _ARCH_RE.findall(name)}
+        if architectures and arch not in architectures:
+            continue
+        if plat == "darwin" and "macos" in name and name.endswith(".zip"):
+            if arch in architectures or (arch in ("arm64", "x64") and "universal" in name):
+                candidates.append((asset, name))
+        elif plat == "win32" and (("windows" in name and name.endswith(".zip")) or name.endswith(".exe")):
+            if not any(token in name for token in ("build-kit", "buildkit", "构建包")):
+                candidates.append((asset, name))
 
     def find_matching(*predicates):
         for pred in predicates:
-            for asset in release.assets:
-                if pred(asset.name.lower()):
+            for asset, name in candidates:
+                if pred(name):
                     return asset
         return None
 
     if plat == "darwin":
-        if arch in ("arm64", "aarch64"):
-            asset = find_matching(
-                lambda n: "macos" in n and "arm64" in n and n.endswith(".zip"),
-                lambda n: "macos" in n and n.endswith(".zip"),
-            )
-        else:
-            asset = find_matching(
-                lambda n: "macos" in n and ("x64" in n or "x86_64" in n) and n.endswith(".zip"),
-                lambda n: "macos" in n and n.endswith(".zip"),
-            )
+        asset = find_matching(lambda n: "universal" not in n, lambda n: "universal" in n)
         return (asset, "download") if asset is not None else (None, "browser")
 
     if plat == "win32":
+        def is_update(name):
+            return "update" in name or "更新包" in name
+
         if is_portable:
-            update_asset = find_matching(lambda n: "windows" in n and "update" in n and n.endswith(".zip"))
-            if update_asset is not None:
-                return update_asset, "windows_portable_update"
+            updates = [asset for asset, name in candidates if is_update(name) and name.endswith(".zip")]
+            for update_asset in updates:
+                if update_asset.has_valid_sha256:
+                    return update_asset, "windows_portable_update"
+            if updates:
+                return updates[0], "download"
         asset = find_matching(
-            lambda n: "windows" in n and "portable" in n and n.endswith(".zip"),
-            lambda n: "windows" in n and "build-kit" not in n and n.endswith(".zip"),
-            lambda n: n.endswith(".exe"),
+            lambda n: not is_update(n) and ("portable" in n or "免安装" in n),
+            lambda n: not is_update(n) and n.endswith(".zip"),
+            lambda n: not is_update(n) and n.endswith(".exe"),
         )
         return (asset, "download") if asset is not None else (None, "browser")
 
@@ -261,6 +285,12 @@ def download_asset(
     filename = Path(asset.name).name
     if not filename or filename != asset.name or filename in (".", ".."):
         raise ValueError(f"无效的下载文件名：{asset.name}")
+    if asset.sha256 and not asset.has_valid_sha256:
+        raise ValueError("发布文件的 SHA-256 摘要无效。")
+    if asset.size is not None and asset.size < 0:
+        raise ValueError("发布文件大小无效。")
+    if cancel_event is not None and cancel_event.is_set():
+        raise UpdateCancelled("下载已取消。")
 
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -269,15 +299,16 @@ def download_asset(
     # Reuse an already-downloaded file if it matches the published SHA-256 digest.
     if asset.sha256 and target.is_file():
         try:
-            if _sha256_file(target) == asset.sha256.lower():
-                size = target.stat().st_size
+            size = target.stat().st_size
+            if (asset.size is None or size == asset.size) and _sha256_file(target) == asset.sha256.lower():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise UpdateCancelled("下载已取消。")
                 if progress is not None:
                     progress(size, size)
                 return target
         except OSError:
             pass
 
-    part = dest_dir / f".{filename}.part"
     request = Request(
         asset.download_url,
         headers={
@@ -289,33 +320,42 @@ def download_asset(
     digest = hashlib.sha256()
     downloaded = 0
 
-    try:
-        with urlopen(request, timeout=timeout, context=context) as response, part.open("wb") as output:
-            header_size = response.headers.get("Content-Length")
-            total = int(header_size) if (header_size and header_size.isdigit()) else asset.size
+    # Each downloader owns its staging file, including when two instances request the same release.
+    with TemporaryDirectory(prefix=".onesync-download-", dir=dest_dir) as staging:
+        part = Path(staging) / filename
+        with urlopen(request, timeout=timeout, context=context) as response, part.open("xb") as output:
+            total = asset.size
+            header = response.headers.get("Content-Length")
+            if header is not None:
+                if not re.fullmatch(r"[0-9]+", header.strip()):
+                    raise ValueError("服务器返回的下载文件长度无效。")
+                response_size = int(header)
+                if total is not None and response_size != total:
+                    raise ValueError("服务器返回的文件长度与发布信息不一致。")
+                total = response_size
             if progress is not None:
-                progress(0, total)
+                progress(0, total or 0)
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise UpdateCancelled("下载已取消。")
                 chunk = response.read(_CHUNK_SIZE)
                 if not chunk:
                     break
+                downloaded += len(chunk)
+                if total is not None and downloaded > total:
+                    raise ValueError("下载文件长度超过发布信息。")
                 output.write(chunk)
                 digest.update(chunk)
-                downloaded += len(chunk)
                 if progress is not None:
-                    progress(downloaded, total)
+                    progress(downloaded, total or 0)
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelled("下载已取消。")
+        if total is not None and downloaded != total:
+            raise ValueError(f"下载文件不完整，应为 {total:,} 字节，实际收到 {downloaded:,} 字节。")
         if asset.sha256 and digest.hexdigest() != asset.sha256.lower():
             raise ValueError("下载文件 SHA-256 校验失败，已自动清理损坏文件，请重试。")
         os.replace(part, target)
         return target
-    except BaseException:
-        try:
-            part.unlink()
-        except OSError:
-            pass
-        raise
 
 
 def _plain(path: Path, mode_check) -> bool:
@@ -354,8 +394,13 @@ def find_portable_launcher(start_path: Optional[Path] = None) -> Optional[Path]:
     return None
 
 
-def _read_program_zip(update_zip: Path) -> tuple[bytes, dict[str, bytes]]:
-    with ZipFile(update_zip, "r") as outer:
+def _read_program_zip(update_zip: Path, expected_sha256: str) -> tuple[bytes, dict[str, bytes]]:
+    if not _SHA256_RE.fullmatch(expected_sha256):
+        raise ValueError("应用内安装需要发布文件的有效 SHA-256 摘要。")
+    archive_bytes = update_zip.read_bytes()
+    if hashlib.sha256(archive_bytes).hexdigest() != expected_sha256.lower():
+        raise ValueError("安装前校验更新包 SHA-256 失败，请重新下载。")
+    with ZipFile(BytesIO(archive_bytes), "r") as outer:
         matches = [name for name in outer.namelist() if Path(name).name == "program.zip" and not name.endswith("/")]
         if len(matches) != 1:
             raise ValueError("更新包中未找到有效的 program.zip，请前往发布页下载完整包。")
@@ -377,7 +422,7 @@ def _read_program_zip(update_zip: Path) -> tuple[bytes, dict[str, bytes]]:
     return payload, files
 
 
-def apply_windows_portable_update(update_zip: Path, launcher: Path) -> None:
+def apply_windows_portable_update(update_zip: Path, launcher: Path, *, expected_sha256: str) -> None:
     """Atomically install a verified Windows portable update zip; takes effect on next restart."""
     root = launcher.parent
     app = root / "app"
@@ -395,7 +440,7 @@ def apply_windows_portable_update(update_zip: Path, launcher: Path) -> None:
         raise ValueError("当前目录不是受支持的免安装版结构，请前往发布页下载完整包。")
 
     try:
-        payload, files = _read_program_zip(update_zip)
+        payload, files = _read_program_zip(update_zip, expected_sha256)
     except (BadZipFile, SyntaxError) as error:
         raise ValueError(f"更新包损坏或无法解析（{error}）。") from error
 

@@ -11,7 +11,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 from PySide6 import __version__ as PYSIDE_VERSION
-from PySide6.QtCore import QPoint, QRect, QSignalBlocker, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, QSignalBlocker, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QFrame,
@@ -32,7 +32,7 @@ from app_updater import (
 from qt_diff import (
     ActionDelegate, DifferenceDelegate, DifferenceModel, DiffTableView, INCLUDE_COLUMN, SORT_ROLE, SyncCheckDelegate,
 )
-from qt_folders import FolderTree
+from qt_folders import FolderTree, in_folder
 from qt_style import (
     ButtonFocusFilter, FilterTab, RoundedDialog, RoundedMenu, T,
     app_icon_pixmap, apply_theme, interface_icon, load_theme_mode, repolish, save_theme_mode,
@@ -360,16 +360,16 @@ class PlanFilter(QSortFilterProxyModel):
         return self.category != "all" or bool(self.query) or bool(self.folder_prefix)
 
     def filter_by(self, category, query, folder):
-        if hasattr(self, "beginFilterChange"):
+        # Qt 6.9 provides beginFilterChange, but endFilterChange was added in 6.10.
+        paired = hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange")
+        if paired:
             self.beginFilterChange()
-            self.category = category
-            self.query = query.strip().casefold()
-            self.folder_prefix = f"{folder}/" if folder else ""
+        self.category = category
+        self.query = query.strip().casefold()
+        self.folder_prefix = f"{folder}/" if folder else ""
+        if paired:
             self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
         else:
-            self.category = category
-            self.query = query.strip().casefold()
-            self.folder_prefix = f"{folder}/" if folder else ""
             self.invalidateRowsFilter()
 
     def matches_source_row(self, source_row: int) -> bool:
@@ -377,7 +377,7 @@ class PlanFilter(QSortFilterProxyModel):
         entry = model.difference_at(source_row)
         if entry is None:
             return False
-        if self.folder_prefix and not entry.key.startswith(self.folder_prefix):
+        if self.folder_prefix and not in_folder(entry, self.folder_prefix):
             return False
         if self.query:
             matched = self.query in entry.relative_path.casefold()
@@ -410,13 +410,16 @@ class PlanFilter(QSortFilterProxyModel):
         return self.matches_source_row(source_row)
 
 
-class AboutDialog(RoundedDialog):
-    """About dialog showing version info, GitHub update check, download, and Windows portable update."""
-
+class _UpdateSignals(QObject):
+    """Workers retain this sender until completion, even after the dialog closes."""
     check_completed = Signal(object, str)
     download_progress = Signal(int, int)
     download_stage = Signal(str)
     download_completed = Signal(str, object, str)
+
+
+class AboutDialog(RoundedDialog):
+    """About dialog showing version info, GitHub update check, download, and Windows portable update."""
 
     def __init__(self, parent=None):
         super().__init__(parent, f"关于{APP_NAME}")
@@ -431,10 +434,11 @@ class AboutDialog(RoundedDialog):
         self._portable_launcher = find_portable_launcher()
         self._cancel_event = Event()
 
-        self.check_completed.connect(self._on_check_completed, Qt.ConnectionType.QueuedConnection)
-        self.download_progress.connect(self._on_download_progress, Qt.ConnectionType.QueuedConnection)
-        self.download_stage.connect(self._on_download_stage, Qt.ConnectionType.QueuedConnection)
-        self.download_completed.connect(self._on_download_completed, Qt.ConnectionType.QueuedConnection)
+        self._signals = _UpdateSignals()
+        self._signals.check_completed.connect(self._on_check_completed, Qt.ConnectionType.QueuedConnection)
+        self._signals.download_progress.connect(self._on_download_progress, Qt.ConnectionType.QueuedConnection)
+        self._signals.download_stage.connect(self._on_download_stage, Qt.ConnectionType.QueuedConnection)
+        self._signals.download_completed.connect(self._on_download_completed, Qt.ConnectionType.QueuedConnection)
 
         self._build_content()
         self._apply_state()
@@ -559,7 +563,10 @@ class AboutDialog(RoundedDialog):
             self.primary_action_button.setIcon(QIcon())
 
     def _can_apply_portable_update(self) -> bool:
-        return self._update_mode == "windows_portable_update" and self._portable_launcher is not None
+        return (
+            self._update_mode == "windows_portable_update" and self._portable_launcher is not None
+            and self._asset is not None and self._asset.has_valid_sha256
+        )
 
     def _apply_state(self) -> None:
         self.check_button.setEnabled(not self._busy)
@@ -653,16 +660,17 @@ class AboutDialog(RoundedDialog):
         self._busy = True
         self._state = "checking"
         self._apply_state()
+        signals = self._signals
 
         def worker():
             try:
                 release = fetch_latest_release()
             except Exception as error:
                 LOG.warning("检查更新失败 · %s", error)
-                self.check_completed.emit(None, str(error))
+                signals.check_completed.emit(None, str(error))
             else:
                 LOG.info("检查更新完成 · 最新版本 %s（当前 %s）", release.version, APP_VERSION)
-                self.check_completed.emit(release, "")
+                signals.check_completed.emit(release, "")
 
         Thread(target=worker, daemon=True).start()
 
@@ -728,29 +736,33 @@ class AboutDialog(RoundedDialog):
         apply_in_place = self._can_apply_portable_update()
         launcher = self._portable_launcher
         cancel_event = self._cancel_event
+        signals = self._signals
+        version = self._release.version if self._release else ""
 
         def report(done: int, total: int) -> None:
-            self.download_progress.emit(done, total)
+            signals.download_progress.emit(done, total)
 
         def worker():
             try:
                 if apply_in_place and launcher is not None:
                     with TemporaryDirectory(prefix="onesync-update-") as tmp:
                         zip_path = download_asset(asset, Path(tmp), progress=report, cancel_event=cancel_event)
-                        self.download_stage.emit("正在校验并原子写入程序更新…")
-                        apply_windows_portable_update(zip_path, launcher)
-                    LOG.info("免安装版应用内更新完成 · 版本 %s", self._release.version if self._release else "")
-                    self.download_completed.emit("applied", None, "")
+                        signals.download_stage.emit("正在校验并原子写入程序更新…")
+                        if cancel_event.is_set():
+                            raise UpdateCancelled("下载已取消。")
+                        apply_windows_portable_update(zip_path, launcher, expected_sha256=asset.sha256)
+                    LOG.info("免安装版应用内更新完成 · 版本 %s", version)
+                    signals.download_completed.emit("applied", None, "")
                 else:
                     dest_dir = default_download_dir()
                     saved = download_asset(asset, dest_dir, progress=report, cancel_event=cancel_event)
                     LOG.info("新版本下载完成 · %s", saved)
-                    self.download_completed.emit("downloaded", saved, "")
+                    signals.download_completed.emit("downloaded", saved, "")
             except UpdateCancelled:
-                self.download_completed.emit("cancelled", None, "")
+                signals.download_completed.emit("cancelled", None, "")
             except Exception as error:
                 LOG.warning("更新下载失败 · %s", error)
-                self.download_completed.emit("error", None, str(error))
+                signals.download_completed.emit("error", None, str(error))
 
         Thread(target=worker, daemon=True).start()
 
@@ -857,6 +869,10 @@ class SyncWindow(QMainWindow):
             True: interface_icon("sidebar", 15, T.ACCENT),
             False: interface_icon("sidebar", 15, T.INK_SECONDARY),
         }
+        self._swap_icons = {
+            True: interface_icon("swap", 14, T.INK_SECONDARY),
+            False: interface_icon("swap", 14, T.SUBTLE_TEXT),
+        }
         self._setup_icons = {
             "folder": interface_icon("folder", 15, "#FFFFFF"),
             "scan": interface_icon("scan", 15, "#FFFFFF"),
@@ -919,17 +935,12 @@ class SyncWindow(QMainWindow):
         for card in (self.left_card, self.right_card):
             card.changed.connect(self._folders_changed)
 
-        connector = QFrame()
-        connector.setProperty("role", "pairConnector")
-        connector.setFixedSize(28, 28)
-        conn_layout = QHBoxLayout(connector)
-        conn_layout.setContentsMargins(0, 0, 0, 0)
-        self.connector_icon = label()
-        self.connector_icon.setPixmap(interface_icon("swap", 14, T.MUTED).pixmap(QSize(14, 14), 2.0))
-        conn_layout.addWidget(self.connector_icon, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.swap_button = button("", self._swap_folders, "swapBtn", "swap", T.INK_SECONDARY, 14)
+        self.swap_button.setFixedSize(30, 30)
+        self.swap_button.setAccessibleName("互换文件夹 ① 与 ②")
 
         folders.addWidget(self.left_card, 1)
-        folders.addWidget(connector, alignment=Qt.AlignmentFlag.AlignVCenter)
+        folders.addWidget(self.swap_button, alignment=Qt.AlignmentFlag.AlignVCenter)
         folders.addWidget(self.right_card, 1)
         layout.addLayout(folders)
 
@@ -1314,7 +1325,6 @@ class SyncWindow(QMainWindow):
         self.log_button.setIcon(interface_icon("log", 15, T.INK_SECONDARY))
         self.versions_button.setIcon(interface_icon("archive", 15, T.INK_SECONDARY))
         self.about_button.setIcon(interface_icon("info", 15, T.INK_SECONDARY))
-        self.connector_icon.setPixmap(interface_icon("swap", 14, T.MUTED).pixmap(QSize(14, 14), 2.0))
         self.align_button.setIcon(interface_icon("move", 14, T.VIOLET_TEXT))
         self.issues_button.setIcon(interface_icon("warning", 14, T.AMBER_TEXT))
         self.result_issues_button.setIcon(interface_icon("warning", 14, T.AMBER_TEXT))
@@ -1343,6 +1353,13 @@ class SyncWindow(QMainWindow):
 
     def _go_home(self):
         if self.future is not None:
+            return
+        detail = (
+            "返回主页将清空当前已选目录与同步计划，需要重新选择文件夹。是否继续？"
+            if self.plan is not None
+            else "返回主页将清空当前已选目录。是否继续？"
+        )
+        if not self._message(self, "返回主页", detail, "返回主页"):
             return
         if self.preview:
             self.preview = False
@@ -1444,6 +1461,9 @@ class SyncWindow(QMainWindow):
 
     def _focus_pending(self):
         if "pending" in self.filter_buttons and self.filter_buttons["pending"].isVisible():
+            with QSignalBlocker(self.search):
+                self.search.clear()
+            self.folder_tree.setCurrentItem(self.folder_tree.items_by_key[""])
             self.filter_buttons["pending"].click()
 
     def _show_align_menu(self):
@@ -1469,6 +1489,31 @@ class SyncWindow(QMainWindow):
         anchor = self.align_button.mapToGlobal(QPoint(0, self.align_button.height() + 4))
         menu.exec(anchor)
         menu.deleteLater()
+
+    def _swap_folders(self):
+        if self.future is not None or self.preview:
+            return
+        left_folder, left_display = self.left_card.folder, self.left_card.path_label.full_text
+        right_folder, right_display = self.right_card.folder, self.right_card.path_label.full_text
+        if left_folder is None and right_folder is None:
+            return
+        if self.plan is not None and not self._message(
+            self,
+            "互换文件夹 ① 与 ②",
+            "互换左右文件夹将清空当前同步计划，需要重新扫描差异。是否继续？",
+            "互换文件夹",
+        ):
+            return
+        with QSignalBlocker(self.left_card), QSignalBlocker(self.right_card):
+            if right_folder is not None:
+                self.left_card.set_folder(right_folder, right_display)
+            else:
+                self.left_card.clear_folder()
+            if left_folder is not None:
+                self.right_card.set_folder(left_folder, left_display)
+            else:
+                self.right_card.clear_folder()
+        self._folders_changed()
 
     def _folders_changed(self):
         cards = (self.left_card, self.right_card)
@@ -1690,7 +1735,7 @@ class SyncWindow(QMainWindow):
         self.detail_reason.setToolTip(f"{entry.relative_path}\n{reason}")
 
     def _actions_changed(self):
-        checks = self.model.direct_check_counts() if self.plan and not self.plan_applied else None
+        checks = self.model.folder_check_counts() if self.plan and not self.plan_applied else None
         self.folder_tree.set_check_counts(checks)
         self._select_first()
         self._refresh_controls()
@@ -1726,8 +1771,9 @@ class SyncWindow(QMainWindow):
         else:
             prefix = f"{self.folder_tree.scope}/" if self.folder_tree.scope else ""
             copied = skipped = review = total = 0
-            for item in self.result.files:
-                if prefix and not item.key.startswith(prefix):
+            for row, difference in enumerate(self.plan.differences):
+                item = self.model.file_result(row)
+                if item is None or (prefix and not in_folder(difference, prefix)):
                     continue
                 total += 1
                 copied += item.outcome in (Outcome.COPIED, Outcome.MOVED)
@@ -1751,6 +1797,21 @@ class SyncWindow(QMainWindow):
         self.model.set_editable(editable)
         for card in (self.left_card, self.right_card):
             card.set_interactive(not busy and not self.preview)
+        has_any_folder = self.left_card.folder is not None or self.right_card.folder is not None
+        can_swap = has_any_folder and not busy and not self.preview
+        self.swap_button.setEnabled(can_swap)
+        self.swap_button.setIcon(self._swap_icons[can_swap])
+        self.swap_button.setCursor(
+            Qt.CursorShape.PointingHandCursor if can_swap else Qt.CursorShape.ArrowCursor
+        )
+        if not can_swap:
+            self.swap_button.setToolTip(
+                "示例预览模式不支持互换文件夹" if self.preview else "选择至少一个文件夹后可互换 ① 与 ②"
+            )
+        elif has_plan:
+            self.swap_button.setToolTip("互换文件夹 ① 与 ②（将清空当前计划并需重新扫描）")
+        else:
+            self.swap_button.setToolTip("互换文件夹 ① 与 ②")
         self.versions_button.setEnabled(not busy)
         self.table.setColumnHidden(INCLUDE_COLUMN, self.plan_applied)
 
@@ -1877,6 +1938,10 @@ class SyncWindow(QMainWindow):
         self.setup_scan_button.setVisible(not has_plan and not busy)
         self.setup_scan_button.setText(f"选择{missing.title}" if missing else "开始扫描差异")
         self.setup_scan_button.setIcon(self._setup_icons["folder" if missing else "scan"])
+        setup_role = "primarySide2" if missing is self.right_card else "primary"
+        if self.setup_scan_button.property("role") != setup_role:
+            self.setup_scan_button.setProperty("role", setup_role)
+            repolish(self.setup_scan_button)
         self.trust_strip.setVisible(not has_plan and not busy)
 
         self.setup_progress.setVisible(not has_plan and busy)
@@ -1981,15 +2046,17 @@ class SyncWindow(QMainWindow):
         close_btn.setFixedHeight(34)
         dialog.body.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
         dialog.exec()
+        dialog.deleteLater()
 
     def _show_about(self):
         dialog = AboutDialog(self)
         dialog.exec()
+        dialog.deleteLater()
 
     def _show_versions(self):
         dialog = RoundedDialog(self, "文件备份")
         dialog.setFixedWidth(480)
-        hint = label("同步覆盖文件前会自动备份旧版本。要恢复文件，请打开备份文件夹并复制回原位置。", "muted")
+        hint = label("打开批次中的「清单.jsonl」可查看原目录和已备份文件，再将所需文件复制回原位置。旧批次按 left（①）和 right（②）查找。", "muted")
         hint.setWordWrap(True)
         dialog.body.addWidget(hint)
         shown_path = "示例文件的备份保存在临时文件夹中。" if self.preview else str(self.backup_dir)
@@ -2013,6 +2080,7 @@ class SyncWindow(QMainWindow):
         controls.addWidget(close_btn)
         dialog.body.addLayout(controls)
         dialog.exec()
+        dialog.deleteLater()
 
     def _open_versions(self):
         try:
@@ -2041,11 +2109,18 @@ class SyncWindow(QMainWindow):
             accept = button(confirm, popup.accept, "danger" if destructive else "primary")
             accept.setFixedHeight(34)
             accept.setAutoDefault(False)
+            button_width = max(88, default.sizeHint().width(), accept.sizeHint().width())
+            default.setFixedWidth(button_width)
+            accept.setFixedWidth(button_width)
             actions.addWidget(accept)
+        else:
+            default.setMinimumWidth(84)
         default.setDefault(True)
         default.setFocus()
         popup.body.addLayout(actions)
-        return popup.exec() == QDialog.DialogCode.Accepted
+        result = popup.exec()
+        popup.deleteLater()
+        return result == QDialog.DialogCode.Accepted
 
     def _confirm_cleanup(self, dialog):
         if self._message(

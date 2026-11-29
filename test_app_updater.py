@@ -1,5 +1,6 @@
 """Unit tests for GitHub release checking, verified downloading, and Windows portable updates."""
 
+from dataclasses import replace
 import hashlib
 from io import BytesIO
 from pathlib import Path
@@ -136,7 +137,6 @@ class AppUpdaterTests(unittest.TestCase):
                     app_updater.download_asset(bad_asset, dest)
             self.assertEqual(list(dest.iterdir()), [])
 
-            # Cancellation aborts cleanly and deletes the temporary .part file.
             cancel = Event()
             with mock.patch.object(
                 app_updater, "urlopen", return_value=_FakeResponse(data, on_read=cancel.set)
@@ -144,6 +144,71 @@ class AppUpdaterTests(unittest.TestCase):
                 with self.assertRaises(app_updater.UpdateCancelled):
                     app_updater.download_asset(asset, dest, cancel_event=cancel)
             self.assertEqual(list(dest.iterdir()), [])
+
+    def test_select_asset_respects_architecture_package_type_and_installer_digest(self):
+        def select(names, machine, platform, portable=False, sha256="a" * 64):
+            assets = tuple(app_updater.ReleaseAsset(name, "https://example.com/file", 64, sha256) for name in names)
+            release = app_updater.ReleaseInfo("1", "v1", "test", "", "", "", assets)
+            asset, mode = app_updater.select_asset(release, platform_name=platform, machine=machine, portable=portable)
+            return asset.name if asset else None, mode
+
+        arm = "OneSync-macOS-arm64.zip"
+        intel = "OneSync-macOS-x86_64.zip"
+        universal = "OneSync-macOS-universal2.zip"
+        self.assertEqual(select([arm], "x86_64", "darwin"), (None, "browser"))
+        self.assertEqual(select([arm, universal], "amd64", "darwin"), (universal, "download"))
+        self.assertEqual(select([universal, intel], "x86_64", "darwin"), (intel, "download"))
+        self.assertEqual(select([intel], "arm64", "darwin"), (None, "browser"))
+
+        build_kit = "一键同步-Windows构建包.zip"
+        update = "一键同步-Windows-x64-程序更新包.zip"
+        full = "一键同步-Windows-x64-免安装测试包.zip"
+        self.assertEqual(select([build_kit, update], "AMD64", "win32"), (None, "browser"))
+        self.assertEqual(select([build_kit, update, full], "AMD64", "win32"), (full, "download"))
+        self.assertEqual(select([full, update], "AMD64", "win32", True), (update, "windows_portable_update"))
+        self.assertEqual(select([full, update], "arm64", "win32", True), (None, "browser"))
+        self.assertEqual(select([update], "AMD64", "win32", True, sha256=""), (update, "download"))
+        self.assertEqual(select([update], "AMD64", "win32", True, sha256="z" * 64), (None, "browser"))
+
+    def test_download_checks_all_known_lengths_and_preserves_previous_file(self):
+        data = b"new"
+        asset = app_updater.ReleaseAsset("release.zip", "https://example.com/release.zip", len(data))
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            target = dest / asset.name
+            previous = b"previous download"
+            target.write_bytes(previous)
+            for size, headers in (
+                (100, {"Content-Length": "100"}), (100, {}), (100, {"Content-Length": "3"}),
+                (None, {"Content-Length": "100"}), (0, {}), (None, {"Content-Length": "0"}),
+            ):
+                with self.subTest(size=size, headers=headers), mock.patch.object(
+                    app_updater, "urlopen", return_value=_FakeResponse(data, headers=headers),
+                ), self.assertRaises(ValueError):
+                    app_updater.download_asset(replace(asset, size=size), dest)
+                self.assertEqual(target.read_bytes(), previous)
+                self.assertEqual(list(dest.iterdir()), [target])
+            with mock.patch.object(app_updater, "urlopen", return_value=_FakeResponse(data, headers={})):
+                self.assertEqual(app_updater.download_asset(replace(asset, size=None), dest).read_bytes(), data)
+
+    def test_overlapping_downloads_own_their_staging_files(self):
+        data = b"downloaded data"
+        asset = app_updater.ReleaseAsset("release.zip", "https://example.com/a", len(data), hashlib.sha256(data).hexdigest())
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            target = dest / asset.name
+            target.write_bytes(b"previous")
+
+            def run_competing_download(done, total):
+                if done == total:
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        app_updater.download_asset(replace(asset, sha256="c" * 64), dest)
+                    self.assertEqual(target.read_bytes(), b"previous")
+
+            with mock.patch.object(app_updater, "urlopen", side_effect=[_FakeResponse(data), _FakeResponse(data)]):
+                app_updater.download_asset(asset, dest, progress=run_competing_download)
+            self.assertEqual(list(dest.iterdir()), [target])
+            self.assertEqual(target.read_bytes(), data)
 
     def test_find_portable_launcher_and_apply_update_supports_new_modules_and_nested_releases(self):
         with TemporaryDirectory() as tmp:
@@ -176,7 +241,12 @@ class AppUpdaterTests(unittest.TestCase):
                 outer.writestr("一键同步-Windows-x64-程序更新/program.zip", inner_buf.getvalue())
                 outer.writestr("一键同步-Windows-x64-程序更新/先看这里.txt", "notes")
 
-            app_updater.apply_windows_portable_update(update_zip, launcher)
+            for digest in ("", "invalid", "0" * 64):
+                with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, "SHA-256"):
+                    app_updater.apply_windows_portable_update(update_zip, launcher, expected_sha256=digest)
+                self.assertEqual((app_dir / "sync_qt.py").read_text(encoding="utf-8"), "print('v1')\n")
+            digest = hashlib.sha256(update_zip.read_bytes()).hexdigest()
+            app_updater.apply_windows_portable_update(update_zip, launcher, expected_sha256=digest)
             output = subprocess.check_output([sys.executable, "-B", str(app_dir / "sync_qt.py")], text=True)
             self.assertEqual(output.strip(), "v1.4.0-ok")
 

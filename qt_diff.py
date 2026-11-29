@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, Q
 from PySide6.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableView
 
 from qt_style import RoundedMenu, T, draw_chevron, draw_sync_checkbox
+from qt_folders import difference_paths, folder_lineage, in_folder
 from sync_engine import Action, Outcome
 
 
@@ -173,7 +174,7 @@ class DifferenceModel(QAbstractTableModel):
 
     def set_results(self, files):
         self._results = {item.key: item for item in files}
-        self.headerDataChanged.emit(Qt.Orientation.Horizontal, _ACTION_COLUMN, _ACTION_COLUMN)
+        self.headerDataChanged.emit(Qt.Orientation.Horizontal, 1, _ACTION_COLUMN)
         if self._differences:
             self._emit_changes(0, len(self._differences) - 1)
 
@@ -218,7 +219,7 @@ class DifferenceModel(QAbstractTableModel):
             if not difference.is_relocated:
                 continue
             total += 1
-            if not prefix or difference.key.startswith(prefix):
+            if in_folder(difference, prefix):
                 in_scope += 1
         return in_scope, total
 
@@ -228,7 +229,7 @@ class DifferenceModel(QAbstractTableModel):
         prefix = f"{folder}/" if folder else ""
         first_changed = last_changed = None
         for row, difference in enumerate(self._differences):
-            if not difference.is_relocated or (prefix and not difference.key.startswith(prefix)):
+            if not difference.is_relocated or not in_folder(difference, prefix):
                 continue
             if self._actions[row] == action and self._included[row]:
                 continue
@@ -283,7 +284,8 @@ class DifferenceModel(QAbstractTableModel):
                 if section == _ACTION_COLUMN and self._results:
                     return "执行结果"
                 if section in (1, 2):
-                    return self.folder_headers[section - 1]
+                    folder = self.folder_headers[section - 1]
+                    return f"同步前 · {folder}" if self._results else folder
                 return _HEADERS[section]
             if role == Qt.ItemDataRole.TextAlignmentRole:
                 if section == INCLUDE_COLUMN:
@@ -428,20 +430,26 @@ class DifferenceModel(QAbstractTableModel):
             self._emit_changes(row, row)
         return True
 
-    def direct_check_counts(self):
-        counts = {}
+    def folder_check_counts(self):
+        groups = {}
         for difference, action, included in zip(self._differences, self._actions, self._included):
             if action is not None:
-                folder = difference.key.rpartition("/")[0]
-                checked, ready = counts.get(folder, (0, 0))
-                counts[folder] = checked + included, ready + 1
+                parents = tuple(key.rpartition("/")[0] for key, _ in difference_paths(difference))
+                checked, ready = groups.get(parents, (0, 0))
+                groups[parents] = checked + included, ready + 1
+        counts = {}
+        for parents, (checked, ready) in groups.items():
+            # A relocation belongs to both subtrees but counts only once in a common ancestor.
+            for key in {key for parent in parents for key in folder_lineage(parent)}:
+                previous_checked, previous_ready = counts.get(key, (0, 0))
+                counts[key] = previous_checked + checked, previous_ready + ready
         return counts
 
     def set_folder_included(self, folder, included):
         if not self._editable:
             return
         prefix = f"{folder}/" if folder else ""
-        rows = [row for row, difference in enumerate(self._differences) if difference.key.startswith(prefix)]
+        rows = [row for row, difference in enumerate(self._differences) if in_folder(difference, prefix)]
         self.set_rows_included(rows, included)
 
     def _emit_changes(self, first, last):

@@ -50,6 +50,9 @@ class Theme:
     CHECK_DISABLED_MARK: str
 
     SIDE2: str
+    SIDE2_BTN: str
+    SIDE2_BTN_HOVER: str
+    SIDE2_BTN_PRESSED: str
     SIDE2_SOFT: str
     SIDE2_SOFT_HOVER: str
     SIDE2_SOFT_BORDER: str
@@ -131,6 +134,9 @@ LIGHT_THEME = Theme(
     CHECK_DISABLED_MARK="#93C5FD",
 
     SIDE2="#0D9488",
+    SIDE2_BTN="#0D9488",
+    SIDE2_BTN_HOVER="#0F766E",
+    SIDE2_BTN_PRESSED="#115E59",
     SIDE2_SOFT="#E6F7F5",
     SIDE2_SOFT_HOVER="#CCFBF1",
     SIDE2_SOFT_BORDER="#99F6E4",
@@ -213,6 +219,9 @@ DARK_THEME = Theme(
     CHECK_DISABLED_MARK="#3B5C96",
 
     SIDE2="#14B8A6",
+    SIDE2_BTN="#0D9488",
+    SIDE2_BTN_HOVER="#0F766E",
+    SIDE2_BTN_PRESSED="#115E59",
     SIDE2_SOFT="#112E2E",
     SIDE2_SOFT_HOVER="#163E3D",
     SIDE2_SOFT_BORDER="#1E5452",
@@ -713,7 +722,6 @@ QFrame[role="card"], QFrame[role="folderCard"] {{
 }}
 QFrame[role="folderCard"][hovered="true"] {{ border-color: {T.BORDER_STRONG}; background: {T.CARD_HOVER_BG}; }}
 QFrame[role="folderCard"][dragOver="true"] {{ border: 2px dashed {T.ACCENT}; background: {T.ACCENT_SOFT}; }}
-QFrame[role="pairConnector"] {{ background: {T.BG_SURFACE}; border: 1px solid {T.BORDER_SUBTLE}; border-radius: 14px; }}
 QFrame[role="diagramLink"] {{ background: {T.BORDER_STRONG}; border-radius: 1px; }}
 QFrame[role="scopeBar"] {{
     background: {T.BG_SUBTLE}; border: none;
@@ -748,6 +756,14 @@ QPushButton[role="small"] {{
 QPushButton[role="small"]:hover {{ background: {T.BG_HOVER}; border-color: {T.BORDER_STRONG}; color: {T.INK}; }}
 QPushButton[role="small"]:disabled {{ color: {T.SUBTLE_TEXT}; background: {T.BG_SUBTLE}; border-color: {T.DIVIDER}; }}
 
+QPushButton[role="swapBtn"] {{
+    background: {T.BG_SURFACE}; border: 1px solid {T.BORDER_STRONG};
+    border-radius: 15px; padding: 0; min-height: 30px;
+}}
+QPushButton[role="swapBtn"]:hover {{ background: {T.BG_HOVER}; border-color: {T.ACCENT}; }}
+QPushButton[role="swapBtn"]:pressed {{ background: {T.BG_TRACK}; }}
+QPushButton[role="swapBtn"]:disabled {{ background: {T.BG_SUBTLE}; border-color: {T.BORDER_SUBTLE}; }}
+
 QPushButton[role="sidebarToggle"] {{
     background: transparent; color: {T.INK_SECONDARY}; border: 1px solid {T.BORDER_SUBTLE};
     padding: 0 11px; font-size: 12px;
@@ -759,15 +775,24 @@ QPushButton[role="sidebarToggle"]:checked {{
 
 QPushButton[role="primary"] {{
     background: {T.ACCENT}; color: #FFFFFF; border: 1px solid {T.ACCENT};
-    padding: 0 18px; font-weight: 700; min-height: 36px;
+    padding: 0 16px; font-weight: 700; min-height: 32px;
 }}
 QPushButton[role="primary"]:hover {{ background: {T.ACCENT_HOVER}; border-color: {T.ACCENT_HOVER}; color: #FFFFFF; }}
 QPushButton[role="primary"]:pressed {{ background: {T.ACCENT_PRESSED}; border-color: {T.ACCENT_PRESSED}; }}
 QPushButton[role="primary"][keyboardFocus="true"]:focus {{ border: 2px solid {T.ACCENT_SOFT_BORDER_HOVER}; }}
 QPushButton[role="primary"]:disabled {{ background: {T.BORDER_SUBTLE}; color: {T.SUBTLE_TEXT}; border-color: {T.BORDER_SUBTLE}; }}
 
+QPushButton[role="primarySide2"] {{
+    background: {T.SIDE2_BTN}; color: #FFFFFF; border: 1px solid {T.SIDE2_BTN};
+    padding: 0 16px; font-weight: 700; min-height: 32px;
+}}
+QPushButton[role="primarySide2"]:hover {{ background: {T.SIDE2_BTN_HOVER}; border-color: {T.SIDE2_BTN_HOVER}; color: #FFFFFF; }}
+QPushButton[role="primarySide2"]:pressed {{ background: {T.SIDE2_BTN_PRESSED}; border-color: {T.SIDE2_BTN_PRESSED}; }}
+QPushButton[role="primarySide2"][keyboardFocus="true"]:focus {{ border: 2px solid {T.SIDE2_SOFT_BORDER_HOVER}; }}
+QPushButton[role="primarySide2"]:disabled {{ background: {T.BORDER_SUBTLE}; color: {T.SUBTLE_TEXT}; border-color: {T.BORDER_SUBTLE}; }}
+
 QPushButton[role="danger"] {{
-    background: {T.ROSE}; color: #FFFFFF; border: 1px solid {T.ROSE}; padding: 0 16px; font-weight: 700; min-height: 34px;
+    background: {T.ROSE}; color: #FFFFFF; border: 1px solid {T.ROSE}; padding: 0 16px; font-weight: 700; min-height: 32px;
 }}
 QPushButton[role="danger"]:hover {{ background: {T.ROSE_HOVER}; border-color: {T.ROSE_HOVER}; color: #FFFFFF; }}
 

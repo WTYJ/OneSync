@@ -28,11 +28,30 @@ class FolderSummary:
         return self.first_only + self.second_only + self.different + self.relocated
 
 
+def difference_paths(difference):
+    paths = ((difference.key, difference.relative_path),)
+    if difference.is_relocated:
+        return paths + ((difference.right_key, difference.right_relative_path),)
+    return paths
+
+
+def folder_lineage(folder):
+    """Yield the current directory and each ancestor up to the sync root."""
+    while folder:
+        yield folder
+        folder = folder.rpartition("/")[0]
+    yield ""
+
+
+def in_folder(difference, prefix):
+    return difference.key.startswith(prefix) or (
+        difference.right_key is not None and difference.right_key.startswith(prefix)
+    )
+
+
 def summarize_folders(differences):
     folders = {"": FolderSummary("")}
     for difference in differences:
-        keys = difference.key.split("/")[:-1]
-        names = difference.relative_path.split("/")[:-1]
         if difference.is_relocated:
             kind = "relocated"
         elif difference.right is None:
@@ -41,17 +60,22 @@ def summarize_folders(differences):
             kind = "second_only"
         else:
             kind = "different"
-        key = path = ""
-        parent = folders[""]
-        setattr(parent, kind, getattr(parent, kind) + 1)
-        for component, name in zip(keys, names):
-            key = f"{key}/{component}" if key else component
-            path = f"{path}/{name}" if path else name
-            if key not in folders:
-                folders[key] = FolderSummary(path)
-            parent = folders[key]
-            setattr(parent, kind, getattr(parent, kind) + 1)
-        parent.direct += 1
+        direct = set()
+        counted = set()
+        for file_key, file_path in difference_paths(difference):
+            folder = file_key.rpartition("/")[0]
+            display = file_path.rpartition("/")[0]
+            for key, path in zip(folder_lineage(folder), folder_lineage(display)):
+                if key in counted:
+                    break
+                counted.add(key)
+                if key not in folders:
+                    folders[key] = FolderSummary(path)
+                summary = folders[key]
+                setattr(summary, kind, getattr(summary, kind) + 1)
+            if folder not in direct:
+                folders[folder].direct += 1
+                direct.add(folder)
     return folders
 
 
@@ -263,19 +287,13 @@ class FolderTree(QTreeWidget):
         finally:
             self.setUpdatesEnabled(True)
 
-    def set_check_counts(self, direct_counts):
+    def set_check_counts(self, counts):
         previous = self.subtree_checks
-        if direct_counts is None:
-            if previous is None:
-                return
-            counts = None
-        else:
-            counts = dict(direct_counts)
+        if counts is None and previous is None:
+            return
 
         with QSignalBlocker(self):
-            # Items are inserted by depth. Walk from children to parents to total each subtree.
-            for key in reversed(self.items_by_key):
-                item = self.items_by_key[key]
+            for key, item in self.items_by_key.items():
                 path = self.summaries[key].path or "查看整个同步计划"
                 if counts is None:
                     item.setData(0, Qt.ItemDataRole.CheckStateRole, None)
@@ -284,12 +302,8 @@ class FolderTree(QTreeWidget):
                     item.setToolTip(0, path)
                     continue
 
-                checked, ready = counts.setdefault(key, (0, 0))
-                if key:
-                    parent = key.rpartition("/")[0]
-                    parent_checked, parent_ready = counts.get(parent, (0, 0))
-                    counts[parent] = parent_checked + checked, parent_ready + ready
-                if previous is not None and previous.get(key) == (checked, ready):
+                checked, ready = counts.get(key, (0, 0))
+                if previous is not None and previous.get(key, (0, 0)) == (checked, ready):
                     continue
 
                 state = Qt.CheckState.Unchecked

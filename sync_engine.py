@@ -3,6 +3,7 @@
 import ctypes
 import errno
 import hashlib
+import json
 import os
 import re
 import stat
@@ -26,6 +27,7 @@ _TEMP_PREFIX = ".__oneclicksync-"
 _RESERVATION_PREFIX = _TEMP_PREFIX + "reservation-"
 _TRANSFER_PREFIX = _TEMP_PREFIX + "transfer-"
 _RECORD = "recovery.txt"
+_MANIFEST = "清单.jsonl"
 _INCOMING = "incoming"
 _PREVIOUS = "previous"
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -130,6 +132,7 @@ class _TreeIndex:
     entries: Dict[str, _Entry] = field(default_factory=dict)
     files: Dict[str, Tuple[Path, _Parts, _Signature]] = field(default_factory=dict)
     issues: list = field(default_factory=list)
+    damaged_records: list[tuple[str, str, str]] = field(default_factory=list)
     unverified_files: int = 0
 
 
@@ -139,6 +142,7 @@ class _ScanReader:
         self.buffer = memoryview(bytearray(_BLOCK_SIZE))
         self.bytes_read = 0
         self.windows_direct = None
+        self.appledouble_header = None
 
 
 def _inform(progress: _Progress, message: str) -> None:
@@ -227,7 +231,7 @@ def _backup_root(backup_dir: Path, left: Path, right: Path) -> Path:
 
 
 def _system_metadata(key: str) -> bool:
-    return key in _SYSTEM_NAMES or (key.startswith("._") and not key.startswith(_TEMP_PREFIX))
+    return key in _SYSTEM_NAMES
 
 
 def _path_problem(name: str) -> Optional[str]:
@@ -444,6 +448,8 @@ def _read_file(
                 if not length:
                     raise OSError(f"读取期间文件长度已更改（{path}）")
                 digest.update(reader.buffer[:length])
+                if reader.appledouble_header is not None and reader.bytes_read < 8:
+                    reader.appledouble_header.extend(reader.buffer[:min(length, 8 - reader.bytes_read)])
                 reader.bytes_read += length
                 reader.control.read_bytes(length)
         info = os.fstat(source.fileno())
@@ -456,12 +462,15 @@ def _read_file(
     return digest.digest()
 
 
-def _reservations(folder: Path, names: list, issues: list, label: str) -> set:
+def _journal_key(name: str) -> str:
+    return hashlib.sha256(os.fsencode(_name_key(name))).hexdigest()
+
+
+def _reservations(folder: Path, names: list, tree: _TreeIndex, prefix: str, label: str) -> set:
     reserved = set()
     for name in names:
-        legacy = name.startswith(_RESERVATION_PREFIX)
-        if not legacy and not name.startswith(_TRANSFER_PREFIX):
-            continue
+        journal_name = _name_key(name)
+        legacy = journal_name.startswith(_RESERVATION_PREFIX)
         path = folder / name
         try:
             if not legacy:
@@ -472,28 +481,41 @@ def _reservations(folder: Path, names: list, issues: list, label: str) -> set:
                 raise ValueError("恢复记录不是普通文件")
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
             with os.fdopen(os.open(record_path, flags), "rb") as record:
-                contents = record.read(2048)
+                contents = record.read(256 * 1024 + 1)
+            if len(contents) > 256 * 1024:
+                raise ValueError("恢复记录过长")
             target_data, separator, staged_data = contents.partition(b"\n")
             target = os.fsdecode(target_data)
             if not target or target in (".", "..") or _path_problem(target):
                 raise ValueError("无法识别恢复记录")
+            suffix = journal_name.removeprefix(_RESERVATION_PREFIX if legacy else _TRANSFER_PREFIX)
+            if not legacy or re.fullmatch(r"[0-9a-f]{64}", suffix):
+                if suffix != _journal_key(target):
+                    raise ValueError("恢复记录与目标文件名不匹配")
+            related = ""
             if legacy:
                 staged = os.fsdecode(staged_data)
                 if not separator or not staged.startswith(_TEMP_PREFIX) or any(ch in staged for ch in "/\\\n\r\0"):
                     raise ValueError("无法识别恢复记录")
                 candidates = ((staged, folder / staged),)
             else:
+                if separator:
+                    marker, tab, peer = staged_data.partition(b"\t")
+                    if marker != b"move" or not tab or not peer or any(ch < 32 for ch in peer):
+                        raise ValueError("无法识别位置整理记录")
+                    related = f"关联位置（相对于本目录）：{os.fsdecode(peer)}。"
                 candidates = ((f"{_INCOMING}（待写入的新副本）", path / _INCOMING),
                               (f"{_PREVIOUS}（迁出的目标版本）", path / _PREVIOUS))
             reserved.add(_name_key(target))
             available = [description for description, candidate in candidates if candidate.is_file()]
             copies = f"可检查 {'、'.join(available)}。" if available else "当前没有可用的临时副本。"
-            issues.append(
-                f"{label}/{target}：发现未完成的复制，已暂停该路径。恢复位置：{name}。{copies}"
+            tree.issues.append(
+                f"{label}/{target}：发现未完成的复制，已暂停该路径。恢复位置：{name}。{related}{copies}"
                 "请核对原路径中的文件和恢复位置，再把恢复记录或整个恢复文件夹移到同步范围外，重新扫描。"
             )
         except (OSError, ValueError) as error:
-            issues.append(f"{label}/{name}：无法读取同步恢复记录（{error}）")
+            suffix = journal_name.removeprefix(_RESERVATION_PREFIX if legacy else _TRANSFER_PREFIX)
+            tree.damaged_records.append((prefix, suffix, f"{label}/{name}：无法读取同步恢复记录（{error}）"))
     return reserved
 
 
@@ -535,7 +557,7 @@ def _index(tree: _TreeIndex, progress: _Progress, control: ScanControl) -> None:
             issues.append(f"{side} {label}：无法读取目录（{error}）")
             continue
 
-        reserved = _reservations(folder, recovery_names, issues, f"{side} {label}")
+        reserved = _reservations(folder, recovery_names, tree, prefix, f"{side} {label}")
         for name_key in reserved:
             key = f"{prefix}/{name_key}" if prefix else name_key
             index[key] = _Entry("blocked")
@@ -584,10 +606,16 @@ def _hash_files(tree: _TreeIndex, progress: _Progress, control: ScanControl) -> 
         reader.bytes_read = 0
         reader.windows_direct = None
         size, modified_ns = signature[2:4]
+        # AppleDouble sidecars have a 26-byte header. The filename prefix alone
+        # also matches ordinary user files and directories.
+        reader.appledouble_header = bytearray() if size >= 26 and path.name.startswith("._") else None
         try:
             digest = _read_file(path, signature, reader=reader)
-            snapshot = FileSnapshot(size, modified_ns, parts, digest, signature)
-            tree.entries[key] = _Entry("file", snapshot, parts[-1])
+            if reader.appledouble_header in (b"\x00\x05\x16\x07\x00\x01\x00\x00", b"\x00\x05\x16\x07\x00\x02\x00\x00"):
+                tree.entries[key] = _Entry("blocked")
+            else:
+                snapshot = FileSnapshot(size, modified_ns, parts, digest, signature)
+                tree.entries[key] = _Entry("file", snapshot, parts[-1])
             verified += 1
         except OSError as error:
             tree.entries[key] = _Entry("blocked")
@@ -747,15 +775,49 @@ def _pair_relocated_and_hints(
     return merged
 
 
+def _damaged_recovery_paths(left: _TreeIndex, right: _TreeIndex, issues: list) -> set:
+    records = left.damaged_records + right.damaged_records
+    if not records:
+        return set()
+    # A lost record can belong to a missing destination. Its name may survive only on the other side.
+    candidates = {folder: {} for folder, _, _ in records}
+    for tree in (left, right):
+        for key in tree.entries:
+            folder, _, name = key.rpartition("/")
+            if folder in candidates:
+                candidates[folder][_journal_key(name)] = key
+    blocked = set()
+    for folder, digest, issue in records:
+        matched = candidates[folder].get(digest)
+        if matched is None:
+            blocked.add(folder)
+            issues.append(f"{issue}。无法确定目标，已暂停此目录及子目录的同步。")
+        else:
+            blocked.add(matched)
+            issues.append(f"{issue}。已根据记录名称暂停 {matched}，请核对恢复位置后重新扫描。")
+    return blocked
+
+
+def _recovery_blocks_path(blocked: set, key: str) -> bool:
+    while key:
+        if key in blocked:
+            return True
+        key = key.rpartition("/")[0]
+    return "" in blocked
+
+
 def _compare_indexes(left: _TreeIndex, right: _TreeIndex, keys: set, control: ScanControl):
     left_index, right_index = left.entries, right.entries
     missing_left, missing_right = set(), set()
     issues = left.issues + right.issues
+    blocked = _damaged_recovery_paths(left, right, issues)
     differences = []
     identical = 0
     for key in sorted(keys):
         control.checkpoint()
         control.compared_path()
+        if blocked and _recovery_blocks_path(blocked, key):
+            continue
         left_file = left_index[key].file if key in left_index else None
         right_file = right_index[key].file if key in right_index else None
         if left_file and right_file:
@@ -820,9 +882,62 @@ def scan(
         return result
 
 
-def _destination_name(folder: _PinnedDirectory, name: str) -> str:
+def _dir_stamp(folder: _PinnedDirectory) -> tuple[int, int]:
+    info = os.fstat(folder.fd) if folder.fd is not None else folder.path.lstat()
+    return info.st_mtime_ns, info.st_ctime_ns
+
+
+class _DirectoryNameCache:
+    """Cache directory listings per pinned folder identity during one sync run."""
+
+    def __init__(self) -> None:
+        self._entries: Dict[_Identity, tuple[tuple[int, int], Dict[str, list[str]]]] = {}
+
+    def _load(self, folder: _PinnedDirectory) -> Dict[str, list[str]]:
+        by_key: Dict[str, list[str]] = {}
+        for entry in folder.names():
+            by_key.setdefault(_name_key(entry), []).append(entry)
+        self._entries[folder.identity] = (_dir_stamp(folder), by_key)
+        return by_key
+
+    def lookup(self, folder: _PinnedDirectory, key: str, *, refresh: bool = False) -> list[str]:
+        cached = None if refresh else self._entries.get(folder.identity)
+        if cached is not None and cached[0] == _dir_stamp(folder):
+            return cached[1].get(key, ())
+        return self._load(folder).get(key, ())
+
+    def record(self, folder: _PinnedDirectory, name: str) -> None:
+        cached = self._entries.get(folder.identity)
+        if cached is None:
+            return
+        _, by_key = cached
+        bucket = by_key.setdefault(_name_key(name), [])
+        if name not in bucket:
+            bucket.append(name)
+        self._entries[folder.identity] = (_dir_stamp(folder), by_key)
+
+    def check_fresh(self, folder: _PinnedDirectory) -> None:
+        cached = self._entries.get(folder.identity)
+        if cached is not None and cached[0] != _dir_stamp(folder):
+            self._entries.pop(folder.identity, None)
+
+    def sync_stamp(self, folder: _PinnedDirectory) -> None:
+        cached = self._entries.get(folder.identity)
+        if cached is not None:
+            self._entries[folder.identity] = (_dir_stamp(folder), cached[1])
+
+    def invalidate(self, folder: _PinnedDirectory) -> None:
+        self._entries.pop(folder.identity, None)
+
+
+def _destination_name(
+    folder: _PinnedDirectory, name: str, dir_cache: Optional[_DirectoryNameCache] = None,
+) -> str:
     key = _name_key(name)
-    matches = [entry for entry in folder.names() if _name_key(entry) == key]
+    if dir_cache is None:
+        matches = [entry for entry in folder.names() if _name_key(entry) == key]
+    else:
+        matches = dir_cache.lookup(folder, key)
     if len(matches) > 1:
         raise OSError(f"发现同名路径冲突，请重新扫描（{folder.file(name)}）")
     if matches:
@@ -831,11 +946,21 @@ def _destination_name(folder: _PinnedDirectory, name: str) -> str:
         folder.file(name).lstat()
     except FileNotFoundError:
         return name
+    if dir_cache is not None:
+        # Something appeared or resolved as an alias; refresh once to classify accurately.
+        matches = dir_cache.lookup(folder, key, refresh=True)
+        if len(matches) > 1:
+            raise OSError(f"发现同名路径冲突，请重新扫描（{folder.file(name)}）")
+        if matches:
+            return matches[0]
     raise OSError(f"文件系统将该名称指向不同拼写的路径（{folder.file(name)}）")
 
 
 @contextmanager
-def _pinned_file(root: Path, root_id: _Identity, parts: _Parts, make_parents: bool = False):
+def _pinned_file(
+    root: Path, root_id: _Identity, parts: _Parts, make_parents: bool = False,
+    *, dir_cache: Optional[_DirectoryNameCache] = None,
+):
     with ExitStack() as stack:
         if os.name == "nt":
             for ancestor in reversed(root.parents):
@@ -846,13 +971,16 @@ def _pinned_file(root: Path, root_id: _Identity, parts: _Parts, make_parents: bo
             raise OSError(f"目录或设备已更换，请重新扫描（{root}）")
         for part in parts[:-1]:
             if make_parents:
-                part = _destination_name(folder, part)
+                part = _destination_name(folder, part, dir_cache)
                 try:
                     folder.file(part).mkdir()
                 except FileExistsError:
                     pass
+                else:
+                    if dir_cache is not None:
+                        dir_cache.record(folder, part)
             folder = _PinnedDirectory(folder.path / part, stack, folder)
-        name = _destination_name(folder, parts[-1]) if make_parents else parts[-1]
+        name = _destination_name(folder, parts[-1], dir_cache) if make_parents else parts[-1]
         yield folder.file(name)
 
 
@@ -1027,15 +1155,22 @@ class _Transfer:
 
 
 @contextmanager
-def _transfer(destination: _PinnedFile):
+def _transfer(
+    destination: _PinnedFile, *, move_peer: Optional[_PinnedFile] = None,
+    dir_cache: Optional[_DirectoryNameCache] = None,
+):
     # A fixed name per destination makes acquiring the journal atomic across application instances.
-    key = hashlib.sha256(os.fsencode(_name_key(destination.name))).hexdigest()
+    key = _journal_key(destination.name)
     directory = destination.folder.file(_TRANSFER_PREFIX + key)
     destination.folder.check()
+    if dir_cache is not None:
+        dir_cache.check_fresh(destination.folder)
     try:
         directory.mkdir()
     except FileExistsError as error:
         raise OSError(f"目标正在同步或有待检查的恢复记录（{destination}）") from error
+    if dir_cache is not None:
+        dir_cache.sync_stamp(destination.folder)
     transfer = None
     try:
         with ExitStack() as stack:
@@ -1046,6 +1181,9 @@ def _transfer(destination: _PinnedFile):
             try:
                 with os.fdopen(record.open_fd(_CREATE_FILE), "wb") as handle:
                     handle.write(os.fsencode(destination.name))
+                    if move_peer is not None:
+                        relative = os.path.relpath(str(move_peer), destination.folder.path)
+                        handle.write(b"\nmove\t" + os.fsencode(Path(relative).as_posix()))
                     handle.flush()
                     os.fsync(handle.fileno())
                 _flush_directory(folder, allow_unsupported=True)
@@ -1060,10 +1198,41 @@ def _transfer(destination: _PinnedFile):
                             pass
     finally:
         if transfer is None or not transfer.retain:
+            if dir_cache is not None:
+                dir_cache.check_fresh(destination.folder)
             directory.rmdir()
+            if dir_cache is not None:
+                dir_cache.sync_stamp(destination.folder)
+        elif dir_cache is not None:
+            dir_cache.invalidate(destination.folder)
 
 
-def _new_run(backup_dir: Path) -> Path:
+def _append_manifest(run: Path, record: dict) -> None:
+    manifest = run / _MANIFEST
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(manifest, flags, 0o600), "wb") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _flush_directory(run, allow_unsupported=True)
+
+
+def _has_temp_entries(folder: Path) -> bool:
+    pending = [folder]
+    while pending:
+        current = pending.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                if _name_key(entry.name).startswith(_TEMP_PREFIX):
+                    return True
+                info = entry.stat(follow_symlinks=False)
+                if not _is_link(info) and stat.S_ISDIR(info.st_mode):
+                    pending.append(Path(entry.path))
+    return False
+
+
+def _new_run(backup_dir: Path, left_root: Path, right_root: Path) -> Path:
     missing = []
     candidate = backup_dir
     while not candidate.exists():
@@ -1075,89 +1244,158 @@ def _new_run(backup_dir: Path) -> Path:
     _directory(backup_dir)
     for folder in reversed(missing):
         _flush_directory(folder.parent, allow_unsupported=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    now = datetime.now(timezone.utc)
+    timestamp = now.strftime("%Y%m%dT%H%M%S%fZ")
     run = backup_dir / f"run-{timestamp}-{uuid.uuid4().hex}"
     run.mkdir()
+    _append_manifest(
+        run,
+        {
+            "type": "run",
+            "version": 1,
+            "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "left_root": str(left_root),
+            "right_root": str(right_root),
+        },
+    )
     _flush_directory(backup_dir, allow_unsupported=True)
     return run
 
 
-def _backup(target: _PinnedFile, current: FileSnapshot, run: Path, target_side: str) -> None:
+def _backup(
+    target: _PinnedFile, current: FileSnapshot, run: Path, target_side: str,
+    *, dir_cache: Optional[_DirectoryNameCache] = None,
+) -> None:
     resolved, identity = _root(run)
-    with _pinned_file(resolved, identity, (target_side, *current._parts), make_parents=True) as archive:
-        with _transfer(archive) as transfer:
+    with _pinned_file(resolved, identity, (target_side, *current._parts), make_parents=True, dir_cache=dir_cache) as archive:
+        with _transfer(archive, dir_cache=dir_cache) as transfer:
             _staged_copy(target, current, transfer.incoming)
             transfer.publish()
+            if dir_cache is not None:
+                dir_cache.record(archive.folder, archive.name)
             transfer.finish()
         for folder in (archive.folder.path, *archive.folder.path.parents):
             _flush_directory(folder, allow_unsupported=True)
             if folder == resolved:
                 break
-
-
-def _check_unchanged(path: _PinnedFile, snapshot: FileSnapshot, message: str) -> None:
-    info = path.lstat()
-    if _is_link(info) or not stat.S_ISREG(info.st_mode) or _signature(info) != snapshot._signature:
-        raise OSError(f"{message}（{path}）")
+    relative = "/".join(current._parts)
+    _append_manifest(
+        run,
+        {
+            "type": "file",
+            "side": target_side,
+            "relative_path": relative,
+            "source_path": str(target),
+            "backup_path": f"{target_side}/{relative}",
+            "size": current.size,
+            "modified_ns": current.modified_ns,
+            "sha256": current._digest.hex(),
+        },
+    )
 
 
 def _move_file(
     moving_root: Path, moving_id: _Identity, moving_snapshot: FileSnapshot, target_parts: _Parts,
     ref_root: Path, ref_id: _Identity, ref_snapshot: FileSnapshot,
+    *, dir_cache: Optional[_DirectoryNameCache] = None,
 ) -> tuple[Outcome, list[str]]:
-    outcome = Outcome.FAILED
-    notes = []
     try:
-        with _pinned_file(ref_root, ref_id, ref_snapshot._parts) as ref_path:
+        with (_pinned_file(ref_root, ref_id, ref_snapshot._parts) as ref_path,
+              _pinned_file(moving_root, moving_id, moving_snapshot._parts) as current,
+              _pinned_file(moving_root, moving_id, target_parts, make_parents=True, dir_cache=dir_cache) as destination):
             _check_root(ref_root, ref_id)
             ref_path.folder.check()
-            _check_unchanged(ref_path, ref_snapshot, "参考侧文件已更改，请重新扫描")
-        with (_pinned_file(moving_root, moving_id, moving_snapshot._parts) as current,
-              _pinned_file(moving_root, moving_id, target_parts, make_parents=True) as destination):
+            _verify(ref_path, ref_snapshot)
             _check_root(moving_root, moving_id)
             current.folder.check()
+            _verify(current, moving_snapshot)
             destination.folder.check()
-            _check_unchanged(current, moving_snapshot, "待移动的文件已更改，请重新扫描")
             _check_missing(destination)
-            if _try_atomic_new(current, destination):
-                try:
-                    remaining = current.lstat()
-                except FileNotFoundError:
-                    remaining = None
-                if remaining is None:
-                    outcome = Outcome.MOVED
-                    _flush_directory(destination.folder, allow_unsupported=True)
-                    _flush_directory(current.folder, allow_unsupported=True)
-                else:
-                    # Hardlink path (Linux): verify destination before removing old link.
-                    _verify_detached(destination, moving_snapshot)
-                    _flush_directory(destination.folder, allow_unsupported=True)
-                    if _is_link(remaining) or _signature(remaining) != moving_snapshot._signature:
-                        raise OSError(f"新位置已写入，但原位置文件已更改，已保留原路径供核对（{current}）")
-                    current.unlink()
-                    outcome = Outcome.MOVED
-                    _flush_directory(current.folder, allow_unsupported=True)
-            else:
-                # Non-atomic fallback (e.g. macOS exFAT): protect destination with a transfer journal.
-                with _transfer(destination) as transfer:
-                    _check_unchanged(current, moving_snapshot, "待移动的文件已更改，请重新扫描")
-                    _check_missing(destination)
-                    _staged_copy(current, moving_snapshot, transfer.incoming)
-                    _check_root(moving_root, moving_id)
-                    current.folder.check()
-                    destination.folder.check()
-                    _check_unchanged(current, moving_snapshot, "待移动的文件已更改，请重新扫描")
-                    transfer.publish()
-                    transfer.finish()
-                remaining = current.lstat()
-                if _is_link(remaining) or _signature(remaining) != moving_snapshot._signature:
-                    raise OSError(f"新位置已写入，但原位置文件已更改，已保留原路径供核对（{current}）")
-                current.unlink()
-                outcome = Outcome.MOVED
-                _flush_directory(current.folder, allow_unsupported=True)
+            with (_transfer(current, move_peer=destination, dir_cache=dir_cache) as old,
+                  _transfer(destination, move_peer=current, dir_cache=dir_cache) as new):
+                _publish_move(old, new, moving_snapshot, ref_path, ref_snapshot)
+                if dir_cache is not None:
+                    dir_cache.record(destination.folder, destination.name)
+                    dir_cache.invalidate(current.folder)
     except OSError as error:
-        notes.append(str(error))
-    return outcome, notes
+        return Outcome.FAILED, [str(error)]
+    return Outcome.MOVED, []
+
+
+def _publish_move(old: _Transfer, new: _Transfer, snapshot: FileSnapshot,
+                  reference: _PinnedFile, ref_snapshot: FileSnapshot) -> None:
+    current, destination = old.destination, new.destination
+    # Either path may be scanned independently after an unplug. Keep both records durable until
+    # the final version is verified and removal of the old name has reached disk.
+    old.retain = new.retain = True
+    restore_from = None
+    published = False
+    try:
+        if _try_atomic_new(current, old.incoming):
+            staged = old.incoming
+            # On POSIX other than macOS, exclusive publication above created a hard link.
+            consumed = os.name == "nt" or sys.platform == "darwin"
+            if consumed:
+                restore_from = staged
+            _verify_detached(staged, snapshot)
+        else:
+            consumed = False
+            staged = new.incoming
+            _staged_copy(current, snapshot, staged)
+
+        reference.folder.check()
+        _verify(reference, ref_snapshot)
+        current.folder.check()
+        destination.folder.check()
+        _check_missing(destination)
+        _commit_new(staged, destination)
+        published = True
+        _verify_detached(destination, snapshot)
+        _flush_directory(destination.folder, allow_unsupported=True)
+        if not consumed:
+            # Detach the actual old name into a private directory before conditionally removing it.
+            # An editor may have replaced it during the copy, even with the same size and mtime.
+            current.folder.check()
+            _check_missing(old.previous)
+            current.rename_to(old.previous)
+            restore_from = old.previous
+            _verify_detached(old.previous, snapshot)
+        reference.folder.check()
+        _verify(reference, ref_snapshot)
+        destination.folder.check()
+        current.folder.check()
+        _check_missing(current)
+        _flush_directory(current.folder, allow_unsupported=True)
+        if not consumed:
+            old.previous.unlink()
+    except OSError as error:
+        retain = published or isinstance(error, _IncompleteCopy)
+        if restore_from is not None:
+            try:
+                try:
+                    restore_from.lstat()
+                except FileNotFoundError:
+                    # An exclusive rename may have already published the staged original.
+                    if not published:
+                        raise
+                else:
+                    current.folder.check()
+                    _commit_new(restore_from, current)
+                    _flush_directory(current.folder, allow_unsupported=True)
+                    # A successful copy or hardlink leaves the private name behind.
+                    try:
+                        restore_from.unlink()
+                    except FileNotFoundError:
+                        pass
+            except OSError as restore_error:
+                retain = True
+                error = OSError(f"{error}。原位置无法安全恢复（{current}，{restore_error}）")
+        old.retain = new.retain = retain
+        if retain:
+            raise OSError(f"{error}。请核对原位置 {current} 和新位置 {destination}；"
+                          f"恢复记录位于 {old.folder.path} 和 {new.folder.path}。") from error
+        raise
+    old.retain = new.retain = False
 
 
 def apply_sync(
@@ -1180,6 +1418,8 @@ def apply_sync(
     errors = []
     files = []
     run = None
+    backup_incomplete = False
+    dir_cache = _DirectoryNameCache()
     for item in plan.differences:
         action = actions.get(item.key, Action.SKIP)
         if action == Action.SKIP:
@@ -1191,12 +1431,12 @@ def apply_sync(
             if action == Action.ALIGN_RIGHT:
                 outcome, notes = _move_file(
                     plan.right_root, plan._right_id, item.right, item.left._parts,
-                    plan.left_root, plan._left_id, item.left,
+                    plan.left_root, plan._left_id, item.left, dir_cache=dir_cache,
                 )
             else:
                 outcome, notes = _move_file(
                     plan.left_root, plan._left_id, item.left, item.right._parts,
-                    plan.right_root, plan._right_id, item.right,
+                    plan.right_root, plan._right_id, item.right, dir_cache=dir_cache,
                 )
             if outcome == Outcome.MOVED:
                 moved += 1
@@ -1217,8 +1457,8 @@ def apply_sync(
         try:
             target_parts = target._parts if target else source._parts
             with (_pinned_file(source_root, source_id, source._parts) as source_path,
-                  _pinned_file(target_root, target_id, target_parts, make_parents=target is None) as destination,
-                  _transfer(destination) as transfer):
+                  _pinned_file(target_root, target_id, target_parts, make_parents=target is None, dir_cache=dir_cache) as destination,
+                  _transfer(destination, dir_cache=dir_cache) as transfer):
                 if target is None:
                     _check_missing(destination)
                 else:
@@ -1226,8 +1466,12 @@ def apply_sync(
                 _staged_copy(source_path, source, transfer.incoming)
                 if target is not None:
                     if run is None:
-                        run = _new_run(backup_dir)
-                    _backup(destination, target, run, target_side)
+                        run = _new_run(backup_dir, plan.left_root, plan.right_root)
+                    try:
+                        _backup(destination, target, run, target_side, dir_cache=dir_cache)
+                    except OSError:
+                        backup_incomplete = True
+                        raise
                     backed_up += 1
                 _check_root(source_root, source_id)
                 source_path.folder.check()
@@ -1237,7 +1481,11 @@ def apply_sync(
                 destination.folder.check()
                 if target is not None:
                     _verify(destination, target)
+                if target is None:
+                    dir_cache.check_fresh(destination.folder)
                 transfer.publish(target)
+                if target is None:
+                    dir_cache.record(destination.folder, destination.name)
                 copied += 1
                 outcome = Outcome.COPIED
                 transfer.finish(target)
@@ -1248,10 +1496,13 @@ def apply_sync(
 
     if run is not None:
         try:
-            marker = run / ".complete"
-            with marker.open("xb") as handle:
-                os.fsync(handle.fileno())
-            _flush_directory(run, allow_unsupported=True)
+            if backup_incomplete or _has_temp_entries(run):
+                errors.append(f"旧版本备份批次存在未完成或待核对的写入记录，未标记完成且不会被自动清理（{run}）")
+            else:
+                marker = run / ".complete"
+                with marker.open("xb") as handle:
+                    os.fsync(handle.fileno())
+                _flush_directory(run, allow_unsupported=True)
         except OSError as error:
             errors.append(f"无法标记旧版本归档已完成（{run}，{error}）")
     return SyncResult(copied, backed_up, tuple(errors), tuple(files), moved=moved)

@@ -13,6 +13,28 @@ from app_runtime import APP_DATA_DIR, PACKAGED_RUN
 
 
 VERSIONS_DIR = (APP_DATA_DIR if PACKAGED_RUN else Path(__file__).resolve().parent) / "同步旧版本"
+_TEMP_PREFIX = ".__oneclicksync-"
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _batch_needs_review(folder: Path) -> bool:
+    """Return True if a backup batch contains recovery/temp files or unreadable links."""
+    pending = [folder]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name.translate(_ASCII_LOWER).startswith(_TEMP_PREFIX):
+                        return True
+                    info = entry.stat(follow_symlinks=False)
+                    if _is_link(info):
+                        return True
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(Path(entry.path))
+        except OSError:
+            return True
+    return False
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -69,6 +91,8 @@ def move_versions_to_trash(versions_dir: Path = VERSIONS_DIR) -> int:
                     continue
                 marker = (folder / ".complete").lstat()
                 if _is_link(marker) or not stat.S_ISREG(marker.st_mode):
+                    continue
+                if _batch_needs_review(folder):
                     continue
                 move_item(folder)
                 moved += 1
