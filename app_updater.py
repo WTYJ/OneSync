@@ -20,19 +20,24 @@ from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
 
 from app_runtime import APP_DATA_DIR, APP_REPO, APP_VERSION
+from apply_windows_update import (
+    SUPPORTED_LAUNCHERS as _PORTABLE_LAUNCHERS,
+    _plain,
+    has_portable_runtime,
+    install_program_payload,
+    parse_program_archive,
+)
 
 
 _CHUNK_SIZE = 64 * 1024
 _VERSION_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)(.*)$")
-_BODY_SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\s+([^\s`]+)")
+_BODY_SHA256_RE = re.compile(r"`?([0-9a-fA-F]{64})`?[ \t]+\*?`?([^\s`*]+)`?")
 _SHA256_RE = re.compile(r"[a-fA-F0-9]{64}")
 _ARCHITECTURES = {
     "arm64": "arm64", "aarch64": "arm64", "x64": "x64", "x86_64": "x64",
     "amd64": "x64", "x86": "x86", "i386": "x86", "i686": "x86", "armv7l": "armv7l",
 }
 _ARCH_RE = re.compile(r"(?<![a-z0-9])(" + "|".join(_ARCHITECTURES) + r")(?![a-z0-9])")
-_PORTABLE_LAUNCHERS = ("一键同步.exe", "启动一键同步.cmd")
-_REQUIRED_PROGRAM_FILES = {"sync_qt.py", "app_runtime.py"}
 
 
 class UpdateCancelled(Exception):
@@ -358,16 +363,6 @@ def download_asset(
         return target
 
 
-def _plain(path: Path, mode_check) -> bool:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    return mode_check(info.st_mode) and not (
-        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
-
-
 def find_portable_launcher(start_path: Optional[Path] = None) -> Optional[Path]:
     """Locate the Windows portable root launcher even when running from app/.releases/<id>/."""
     if start_path is None and os.environ.get("ONESYNC_PORTABLE") != "1":
@@ -377,15 +372,7 @@ def find_portable_launcher(start_path: Optional[Path] = None) -> Optional[Path]:
         current = current.parent
     candidates = (current, *current.parents[:4])
     for root in candidates:
-        app_dir = root / "app"
-        runtime_dir = root / "runtime"
-        if not (
-            _plain(app_dir, stat.S_ISDIR)
-            and _plain(app_dir / "sync_qt.py", stat.S_ISREG)
-            and _plain(runtime_dir, stat.S_ISDIR)
-            and _plain(runtime_dir / "python.exe", stat.S_ISREG)
-            and _plain(runtime_dir / "python313._pth", stat.S_ISREG)
-        ):
+        if not has_portable_runtime(root):
             continue
         for launcher_name in _PORTABLE_LAUNCHERS:
             launcher = root / launcher_name
@@ -406,78 +393,26 @@ def _read_program_zip(update_zip: Path, expected_sha256: str) -> tuple[bytes, di
             raise ValueError("更新包中未找到有效的 program.zip，请前往发布页下载完整包。")
         payload = outer.read(matches[0])
 
-    with ZipFile(BytesIO(payload), "r") as inner:
-        names = inner.namelist()
-        if not names or len(names) != len(set(names)):
-            raise ValueError("更新包程序文件列表异常。")
-        files: dict[str, bytes] = {}
-        for name in names:
-            if "/" in name or "\\" in name or not name.endswith(".py") or name in (".", ".."):
-                raise ValueError(f"更新包包含不受支持的条目：{name}")
-            source = inner.read(name)
-            compile(source, name, "exec")
-            files[name] = source
-        if not _REQUIRED_PROGRAM_FILES.issubset(files):
-            raise ValueError("更新包缺少核心入口文件。")
+    files = parse_program_archive(payload, strict_manifest=False)
     return payload, files
 
 
 def apply_windows_portable_update(update_zip: Path, launcher: Path, *, expected_sha256: str) -> None:
     """Atomically install a verified Windows portable update zip; takes effect on next restart."""
-    root = launcher.parent
-    app = root / "app"
-    runtime = root / "runtime"
-    entry = app / "sync_qt.py"
+    unsupported = "当前目录不是受支持的免安装版结构，请前往发布页下载完整包。"
     if (
         launcher.name.casefold() not in tuple(n.casefold() for n in _PORTABLE_LAUNCHERS)
         or not _plain(launcher, stat.S_ISREG)
-        or not _plain(app, stat.S_ISDIR)
-        or not _plain(entry, stat.S_ISREG)
-        or not _plain(runtime, stat.S_ISDIR)
-        or not _plain(runtime / "python.exe", stat.S_ISREG)
-        or not _plain(runtime / "python313._pth", stat.S_ISREG)
+        or not has_portable_runtime(launcher.parent)
     ):
-        raise ValueError("当前目录不是受支持的免安装版结构，请前往发布页下载完整包。")
+        raise ValueError(unsupported)
 
     try:
         payload, files = _read_program_zip(update_zip, expected_sha256)
     except (BadZipFile, SyntaxError) as error:
         raise ValueError(f"更新包损坏或无法解析（{error}）。") from error
 
-    release_id = hashlib.sha256(payload).hexdigest()
-    releases = app / ".releases"
-    releases.mkdir(exist_ok=True)
-    if not _plain(releases, stat.S_ISDIR):
-        raise OSError("程序版本目录不是普通文件夹。")
-    release = releases / release_id
-
-    with TemporaryDirectory(prefix=".update-", dir=releases) as directory:
-        staged = Path(directory)
-        next_release = staged / "release"
-        next_release.mkdir()
-        for name, source in files.items():
-            (next_release / name).write_bytes(source)
-        if not os.path.lexists(release):
-            try:
-                next_release.rename(release)
-            except OSError:
-                if not os.path.lexists(release):
-                    raise
-        if not _plain(release, stat.S_ISDIR) or any(
-            not _plain(release / name, stat.S_ISREG) or (release / name).read_bytes() != source
-            for name, source in files.items()
-        ):
-            raise OSError("已有程序版本目录校验不完整，请下载完整免安装包。")
-
-        next_entry = staged / "sync_qt.py"
-        next_entry.write_text(
-            "from pathlib import Path\nimport runpy\nimport sys\n\n"
-            f"release = Path(__file__).resolve().parent / '.releases' / {release_id!r}\n"
-            "sys.path.insert(0, str(release))\n"
-            "runpy.run_path(str(release / 'sync_qt.py'), run_name='__main__')\n",
-            encoding="utf-8",
-        )
-        os.replace(next_entry, entry)
+    install_program_payload(launcher, payload, files, unsupported_message=unsupported)
 
 
 def reveal_in_file_manager(path: Path) -> None:

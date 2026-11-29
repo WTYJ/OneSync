@@ -2,12 +2,15 @@
 
 import ctypes
 import errno
+import fnmatch
 import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import sys
+import unicodedata
 import uuid
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -16,9 +19,9 @@ from datetime import datetime, timezone
 from enum import Enum
 from functools import cache
 from pathlib import Path
-from typing import BinaryIO, Callable, Dict, Mapping, Optional, Tuple
+from typing import BinaryIO, Callable, Dict, Iterable, Mapping, Optional, Tuple
 
-from scan_progress import ScanControl
+from scan_progress import ScanControl, SyncControl, SyncStopped
 
 
 _BLOCK_SIZE = 1024 * 1024
@@ -34,6 +37,15 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 _RENAME_EXCLUSIVE = 0x00000004
 _RENAME_NOFOLLOW_ANY = 0x00000010
 _UNSUPPORTED = (errno.ENOTSUP, errno.EINVAL, errno.ENOSYS)
+_FILE_ATTRIBUTE_OFFLINE = 0x00001000
+_FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000
+_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
+_CLOUD_UNHYDRATED_ATTRS = (
+    _FILE_ATTRIBUTE_OFFLINE
+    | _FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | _FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+)
+_IO_REPARSE_TAG_DEDUP = 0x80000013
 _SYSTEM_NAMES = {
     ".ds_store", ".fseventsd", ".spotlight-v100", ".temporaryitems",
     ".trashes", "$recycle.bin", "desktop.ini", "system volume information",
@@ -99,6 +111,7 @@ class ScanResult:
     _left_id: _Identity = field(repr=False)
     _right_id: _Identity = field(repr=False)
     unverified_files: int = 0
+    ignored_files: int = 0
 
 
 @dataclass(frozen=True)
@@ -115,6 +128,7 @@ class SyncResult:
     errors: Tuple[str, ...]
     files: Tuple[FileResult, ...] = ()
     moved: int = 0
+    stopped: bool = False
 
 
 @dataclass(frozen=True)
@@ -131,9 +145,11 @@ class _TreeIndex:
     side: str
     entries: Dict[str, _Entry] = field(default_factory=dict)
     files: Dict[str, Tuple[Path, _Parts, _Signature]] = field(default_factory=dict)
+    benign_reparse_keys: set[str] = field(default_factory=set)
     issues: list = field(default_factory=list)
     damaged_records: list[tuple[str, str, str]] = field(default_factory=list)
     unverified_files: int = 0
+    ignored_files: int = 0
 
 
 class _ScanReader:
@@ -143,6 +159,7 @@ class _ScanReader:
         self.bytes_read = 0
         self.windows_direct = None
         self.appledouble_header = None
+        self.benign_reparse = False
 
 
 def _inform(progress: _Progress, message: str) -> None:
@@ -163,14 +180,42 @@ def _signature(info: os.stat_result) -> _Signature:
     return (*_identity(info), info.st_size, info.st_mtime_ns, time_ns)
 
 
-def _is_link(info: os.stat_result) -> bool:
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
+def _is_benign_reparse_tag(tag: int) -> bool:
+    """Return True for non-surrogate Windows data filters (Cloud Files / NTFS Dedup)."""
+    if tag == 0 or (tag & 0x20000000):
+        return False
+    return (tag & 0xFFFF0000) == 0x90000000 or tag == _IO_REPARSE_TAG_DEDUP
+
+
+def _is_unhydrated_cloud_file(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & _CLOUD_UNHYDRATED_ATTRS)
+
+
+def _has_benign_reparse(info: os.stat_result) -> bool:
+    attrs = getattr(info, "st_file_attributes", 0)
+    if not (attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT) or _is_unhydrated_cloud_file(info):
+        return False
+    return _is_benign_reparse_tag(getattr(info, "st_reparse_tag", 0))
+
+
+def _is_link(info: os.stat_result, *, allow_benign_handle: bool = False) -> bool:
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    if not (attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return False
+    if _is_unhydrated_cloud_file(info):
+        return True
+    tag = getattr(info, "st_reparse_tag", 0)
+    if tag == 0 and allow_benign_handle:
+        return False
+    return not _is_benign_reparse_tag(tag)
 
 
 def _directory(path: Path, device: Optional[int] = None) -> os.stat_result:
     info = path.lstat()
+    if _is_unhydrated_cloud_file(info):
+        raise OSError(f"目录是未下载到本地的云盘占位目录（{path}）")
     if _is_link(info) or not stat.S_ISDIR(info.st_mode):
         raise OSError(f"目录不再可用或是链接（{path}）")
     if device is not None and info.st_dev != device:
@@ -191,8 +236,39 @@ def _check_root(path: Path, expected: _Identity) -> None:
 
 
 def _name_key(name: str) -> str:
-    # Unicode case folding and normalization can merge separate names on exFAT.
-    return name.translate(_ASCII_LOWER)
+    # Canonical NFC aligns macOS NFD with Windows/exFAT NFC without compatibility or ß/ss folding.
+    return unicodedata.normalize("NFC", name).translate(_ASCII_LOWER)
+
+
+def _compile_ignore_rules(patterns: Iterable[str]) -> tuple[tuple[str, bool, bool], ...]:
+    rules = []
+    for raw in patterns or ():
+        text = raw.strip()
+        if not text or text.startswith("#"):
+            continue
+        normalized = text.replace("\\", "/")
+        dir_only = normalized.endswith("/")
+        cleaned = normalized.strip("/")
+        if not cleaned:
+            continue
+        key_pattern = _name_key(cleaned)
+        has_slash = "/" in key_pattern
+        rules.append((key_pattern, has_slash, dir_only))
+    return tuple(rules)
+
+
+def _matches_ignore(
+    rules: tuple[tuple[str, bool, bool], ...], name_key: str, rel_key: str, is_dir: bool
+) -> bool:
+    if not rules:
+        return False
+    for pattern, has_slash, dir_only in rules:
+        if dir_only and not is_dir:
+            continue
+        candidate = rel_key if has_slash else name_key
+        if fnmatch.fnmatchcase(candidate, pattern):
+            return True
+    return False
 
 
 def _contains(parent: Path, child: Path) -> bool:
@@ -264,22 +340,22 @@ def _windows_open_and_close():
     return open_file, close
 
 
-def _pin_windows_directory(path: Path, stack: ExitStack) -> None:
+def _pin_windows_directory(path: Path, stack: ExitStack, *, open_reparse: bool = True) -> None:
     open_file, close = _windows_open_and_close()
     # Allow other readers and writers, but deny renaming/deletion while the handle is held.
-    access = 0x0001 | 0x0080  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
-    flags = 0x02000000 | 0x00200000  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    access = 0x0080  # FILE_READ_ATTRIBUTES (does not require list-directory permission)
+    flags = 0x02000000 | (0x00200000 if open_reparse else 0)  # BACKUP_SEMANTICS [| OPEN_REPARSE_POINT]
     handle = open_file(str(path), access, 0x03, None, 3, flags, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     stack.callback(close, handle)
 
 
-def _open_windows_scan_file(path: Path, sequential: bool) -> Optional[int]:
+def _open_windows_scan_file(path: Path, sequential: bool, *, open_reparse: bool = True) -> Optional[int]:
     from msvcrt import open_osfhandle
 
     open_file, close = _windows_open_and_close()
-    flags = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
+    flags = 0x00200000 if open_reparse else 0  # FILE_FLAG_OPEN_REPARSE_POINT
     if sequential:
         flags |= 0x08000000  # FILE_FLAG_SEQUENTIAL_SCAN
     # GENERIC_READ, share read/write/delete, OPEN_EXISTING.
@@ -327,8 +403,14 @@ class _PinnedDirectory:
         self.path = path
         self.fd = None
         if os.name == "nt":
-            _pin_windows_directory(path, stack)
+            pre_info = _directory(path)
+            if _has_benign_reparse(pre_info):
+                _pin_windows_directory(path, stack, open_reparse=False)
+            else:
+                _pin_windows_directory(path, stack)
             info = _directory(path)
+            if _identity(info) != _identity(pre_info):
+                raise OSError(f"目录或设备已更换，请重新扫描（{path}）")
         else:
             reference = path.name if parent is not None else path
             parent_fd = parent.fd if parent is not None else None
@@ -389,15 +471,22 @@ class _PinnedFile:
                   src_dir_fd=self.folder.fd, dst_dir_fd=destination.folder.fd)
 
 
-def _windows_same_open_file(path: Path | _PinnedFile, signature: _Signature, change_time: int) -> bool:
+def _windows_same_open_file(
+    path: Path | _PinnedFile, signature: _Signature, change_time: int, *, allow_benign_handle: bool = False
+) -> bool:
     # A Windows provider can return different identifiers for path and handle
     # queries. Compare handles opened by the same API, without following links.
-    descriptor = _open_windows_scan_file(Path(str(path)), False)
+    raw_path = Path(str(path))
+    descriptor = (
+        _open_windows_scan_file(raw_path, False, open_reparse=False)
+        if allow_benign_handle
+        else _open_windows_scan_file(raw_path, False)
+    )
     if descriptor is None:
         return False
     try:
         info = os.fstat(descriptor)
-        return (not _is_link(info) and stat.S_ISREG(info.st_mode)
+        return (not _is_link(info, allow_benign_handle=allow_benign_handle) and stat.S_ISREG(info.st_mode)
                 and _signature(info) == signature and info.st_ctime_ns == change_time)
     finally:
         os.close(descriptor)
@@ -406,12 +495,18 @@ def _windows_same_open_file(path: Path | _PinnedFile, signature: _Signature, cha
 def _read_file(
     path: Path | _PinnedFile, expected: _Signature, output: Optional[BinaryIO] = None,
     *, reader: Optional[_ScanReader] = None,
+    sync_control: Optional[SyncControl] = None, allow_stop: bool = False,
 ) -> bytes:
     digest = hashlib.sha256()
     descriptor = None
+    allow_benign = bool(reader is not None and reader.benign_reparse)
     sequential = reader is not None and expected[2] >= _BLOCK_SIZE
     if isinstance(path, Path) and reader is not None and os.name == "nt":
-        descriptor = _open_windows_scan_file(path, sequential)
+        descriptor = (
+            _open_windows_scan_file(path, sequential, open_reparse=False)
+            if allow_benign
+            else _open_windows_scan_file(path, sequential)
+        )
         reader.windows_direct = descriptor is not None
     if descriptor is None:
         nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -419,6 +514,8 @@ def _read_file(
             info = path.lstat()
             if _is_link(info) or not stat.S_ISREG(info.st_mode) or _signature(info) != expected:
                 raise OSError(f"文件已更改，请重新扫描（{path}）")
+            if _has_benign_reparse(info):
+                allow_benign = True
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
         flags |= nofollow | getattr(os, "O_NONBLOCK", 0)
         if sequential:
@@ -426,7 +523,7 @@ def _read_file(
         descriptor = path.open_fd(flags) if isinstance(path, _PinnedFile) else os.open(path, flags)
     with os.fdopen(descriptor, "rb", buffering=-1 if reader is None else 0) as source:
         info = os.fstat(source.fileno())
-        if _is_link(info) or not stat.S_ISREG(info.st_mode):
+        if _is_link(info, allow_benign_handle=allow_benign) or not stat.S_ISREG(info.st_mode):
             raise OSError(f"文件已更改，请重新扫描（{path}）")
         opened_signature = _signature(info)
         opened_ctime = info.st_ctime_ns
@@ -434,13 +531,19 @@ def _read_file(
         if check_windows_identity:
             if os.name != "nt" or opened_signature[2:] != expected[2:]:
                 raise OSError(f"文件已更改，打开时的大小或时间等信息不一致，请重新扫描（{path}）")
-            if not opened_signature[1] or not _windows_same_open_file(path, opened_signature, opened_ctime):
+            if not opened_signature[1] or not _windows_same_open_file(
+                path, opened_signature, opened_ctime, allow_benign_handle=allow_benign
+            ):
                 raise OSError(f"文件已更改，Windows 无法确认打开的文件与路径一致（{path}）")
         if reader is None:
+            if sync_control is not None and allow_stop:
+                sync_control.check_stop()
             while block := source.read(_BLOCK_SIZE):
                 digest.update(block)
                 if output is not None:
                     output.write(block)
+                if sync_control is not None:
+                    sync_control.advance_bytes(len(block), allow_stop=allow_stop)
         else:
             while reader.bytes_read < expected[2]:
                 reader.control.checkpoint()
@@ -453,8 +556,11 @@ def _read_file(
                 reader.bytes_read += length
                 reader.control.read_bytes(length)
         info = os.fstat(source.fileno())
-        if (_is_link(info) or _signature(info) != opened_signature or info.st_ctime_ns != opened_ctime
-                or (check_windows_identity and not _windows_same_open_file(path, opened_signature, opened_ctime))):
+        if (_is_link(info, allow_benign_handle=allow_benign) or _signature(info) != opened_signature
+                or info.st_ctime_ns != opened_ctime
+                or (check_windows_identity and not _windows_same_open_file(
+                    path, opened_signature, opened_ctime, allow_benign_handle=allow_benign
+                ))):
             raise OSError(f"读取期间文件已更改（{path}）")
     info = path.lstat()
     if _is_link(info) or _signature(info) != expected:
@@ -464,6 +570,10 @@ def _read_file(
 
 def _journal_key(name: str) -> str:
     return hashlib.sha256(os.fsencode(_name_key(name))).hexdigest()
+
+
+def _legacy_journal_key(name: str) -> str:
+    return hashlib.sha256(os.fsencode(name.translate(_ASCII_LOWER))).hexdigest()
 
 
 def _reservations(folder: Path, names: list, tree: _TreeIndex, prefix: str, label: str) -> set:
@@ -490,7 +600,7 @@ def _reservations(folder: Path, names: list, tree: _TreeIndex, prefix: str, labe
                 raise ValueError("无法识别恢复记录")
             suffix = journal_name.removeprefix(_RESERVATION_PREFIX if legacy else _TRANSFER_PREFIX)
             if not legacy or re.fullmatch(r"[0-9a-f]{64}", suffix):
-                if suffix != _journal_key(target):
+                if suffix not in (_journal_key(target), _legacy_journal_key(target)):
                     raise ValueError("恢复记录与目标文件名不匹配")
             related = ""
             if legacy:
@@ -519,24 +629,27 @@ def _reservations(folder: Path, names: list, tree: _TreeIndex, prefix: str, labe
     return reserved
 
 
-def _index(tree: _TreeIndex, progress: _Progress, control: ScanControl) -> None:
+def _index(
+    tree: _TreeIndex, progress: _Progress, control: ScanControl,
+    ignore_rules: tuple[tuple[str, bool, bool], ...] = (),
+) -> None:
     root, device, side = tree.root, tree.device, tree.side
     index, issues = tree.entries, tree.issues
-    pending = [((), "")]
+    pending: list[tuple[_Parts, str, Optional[_Identity]]] = [((), "", None)]
     while pending:
         control.checkpoint()
-        parts, prefix = pending.pop()
+        parts, prefix, expected_parent_id = pending.pop()
         folder = root.joinpath(*parts)
         label = "/".join(parts) or str(root)
         location = f"{side} · {label}"
         control.location(location)
         _inform(progress, f"正在清点 {location}")
         try:
-            current = root
-            for part in parts[:-1]:
-                current /= part
-                _directory(current, device)
+            if expected_parent_id is not None:
+                if _identity(_directory(folder.parent, device)) != expected_parent_id:
+                    raise OSError("扫描期间父目录已更换，请重新扫描")
             info = _directory(folder, device)
+            folder_id = _identity(info)
             with os.scandir(folder) as entries:
                 by_name: Dict[str, list] = {}
                 recovery_names = []
@@ -547,8 +660,19 @@ def _index(tree: _TreeIndex, progress: _Progress, control: ScanControl) -> None:
                         continue
                     if key.startswith((_RESERVATION_PREFIX, _TRANSFER_PREFIX)):
                         recovery_names.append(entry.name)
+                        by_name.setdefault(key, []).append(entry.name)
+                        continue
+                    if ignore_rules:
+                        rel_key = f"{prefix}/{key}" if prefix else key
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            is_dir = False
+                        if _matches_ignore(ignore_rules, key, rel_key, is_dir):
+                            tree.ignored_files += 1
+                            continue
                     by_name.setdefault(key, []).append(entry.name)
-            if _identity(_directory(folder, device)) != _identity(info):
+            if _identity(_directory(folder, device)) != folder_id:
                 raise OSError("扫描期间目录已更换，请重新扫描")
         except OSError as error:
             if not parts:
@@ -579,13 +703,17 @@ def _index(tree: _TreeIndex, progress: _Progress, control: ScanControl) -> None:
                 if problem:
                     raise OSError(problem)
                 info = path.lstat()
+                if _is_unhydrated_cloud_file(info):
+                    raise OSError("已跳过未下载到本地的云盘占位文件")
                 if _is_link(info) or info.st_dev != device:
                     raise OSError("已跳过链接或不同设备的挂载点")
                 if stat.S_ISDIR(info.st_mode):
                     index[key] = _Entry("directory", name=name)
-                    pending.append((child_parts, key))
+                    pending.append((child_parts, key, folder_id))
                 elif stat.S_ISREG(info.st_mode):
                     tree.files[key] = path, child_parts, _signature(info)
+                    if _has_benign_reparse(info):
+                        tree.benign_reparse_keys.add(key)
                     control.found_file(info.st_size)
                 else:
                     raise OSError("已跳过非普通文件")
@@ -605,6 +733,7 @@ def _hash_files(tree: _TreeIndex, progress: _Progress, control: ScanControl) -> 
         _inform(progress, f"正在校验 {location}")
         reader.bytes_read = 0
         reader.windows_direct = None
+        reader.benign_reparse = key in tree.benign_reparse_keys
         size, modified_ns = signature[2:4]
         # AppleDouble sidecars have a 26-byte header. The filename prefix alone
         # also matches ordinary user files and directories.
@@ -782,10 +911,12 @@ def _damaged_recovery_paths(left: _TreeIndex, right: _TreeIndex, issues: list) -
     # A lost record can belong to a missing destination. Its name may survive only on the other side.
     candidates = {folder: {} for folder, _, _ in records}
     for tree in (left, right):
-        for key in tree.entries:
+        for key, entry in tree.entries.items():
             folder, _, name = key.rpartition("/")
             if folder in candidates:
                 candidates[folder][_journal_key(name)] = key
+                if entry.name:
+                    candidates[folder][_legacy_journal_key(entry.name)] = key
     blocked = set()
     for folder, digest, issue in records:
         matched = candidates[folder].get(digest)
@@ -848,9 +979,10 @@ def _compare_indexes(left: _TreeIndex, right: _TreeIndex, keys: set, control: Sc
 
 def scan(
     left: Path, right: Path, progress: _Progress = None, *, backup_dir: Optional[Path] = None,
-    control: Optional[ScanControl] = None,
+    control: Optional[ScanControl] = None, ignore_patterns: Iterable[str] = (),
 ) -> ScanResult:
     control = control if control is not None else ScanControl()
+    rules = _compile_ignore_rules(ignore_patterns)
     with control.worker():
         left, left_id = _root(left)
         right, right_id = _root(right)
@@ -864,7 +996,7 @@ def scan(
     # Preserve serial order for the legacy callback and avoid competing reads on a single volume.
     parallel = left_id[0] != right_id[0] and progress is None
     with (ThreadPoolExecutor(max_workers=2) if parallel else nullcontext()) as pool:
-        _scan_pair(pool, _index, left_tree, right_tree, progress, control)
+        _scan_pair(pool, lambda t, p, c: _index(t, p, c, rules), left_tree, right_tree, progress, control)
         with control.worker():
             file_keys = left_tree.files.keys() | right_tree.files.keys()
             control.start_hashing(len(file_keys))
@@ -876,8 +1008,11 @@ def scan(
         control.checkpoint()
         _check_root(left, left_id)
         _check_root(right, right_id)
-        result = ScanResult(left, right, tuple(differences), identical, tuple(sorted(issues)), left_id, right_id,
-                            unverified_files=left_tree.unverified_files + right_tree.unverified_files)
+        result = ScanResult(
+            left, right, tuple(differences), identical, tuple(sorted(issues)), left_id, right_id,
+            unverified_files=left_tree.unverified_files + right_tree.unverified_files,
+            ignored_files=left_tree.ignored_files + right_tree.ignored_files,
+        )
         control.finish()
         return result
 
@@ -963,9 +1098,17 @@ def _pinned_file(
 ):
     with ExitStack() as stack:
         if os.name == "nt":
+            # Best-effort pin ancestors above `root` without failing on traverse-only or mounted parents.
             for ancestor in reversed(root.parents):
-                _pin_windows_directory(ancestor, stack)
-                _directory(ancestor)
+                try:
+                    anc_info = ancestor.lstat()
+                    if stat.S_ISDIR(anc_info.st_mode) and not _is_link(anc_info):
+                        if _has_benign_reparse(anc_info):
+                            _pin_windows_directory(ancestor, stack, open_reparse=False)
+                        else:
+                            _pin_windows_directory(ancestor, stack)
+                except OSError:
+                    continue
         folder = _PinnedDirectory(root, stack)
         if folder.identity != root_id:
             raise OSError(f"目录或设备已更换，请重新扫描（{root}）")
@@ -992,6 +1135,12 @@ def _check_missing(path: _PinnedFile) -> None:
     raise FileExistsError(f"目标已出现，请重新扫描（{path}）")
 
 
+def _check_stat(path: _PinnedFile, file: FileSnapshot) -> None:
+    info = path.lstat()
+    if _is_link(info) or not stat.S_ISREG(info.st_mode) or _signature(info) != file._signature:
+        raise OSError(f"文件已更改，请重新扫描（{path}）")
+
+
 def _verify(path: _PinnedFile, file: FileSnapshot) -> None:
     if _read_file(path, file._signature) != file._digest:
         raise OSError(f"文件内容已更改，请重新扫描（{path}）")
@@ -1000,10 +1149,16 @@ def _verify(path: _PinnedFile, file: FileSnapshot) -> None:
 _CREATE_FILE = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
 
 
-def _write_copy(source: _PinnedFile, signature: _Signature, destination: _PinnedFile,
-                descriptor: int, expected_digest: Optional[bytes] = None) -> None:
+def _write_copy(
+    source: _PinnedFile, signature: _Signature, destination: _PinnedFile,
+    descriptor: int, expected_digest: Optional[bytes] = None,
+    *, sync_control: Optional[SyncControl] = None, allow_stop: bool = False,
+) -> None:
     with os.fdopen(descriptor, "wb") as output:
-        digest = _read_file(source, signature, output)
+        if sync_control is not None:
+            digest = _read_file(source, signature, output, sync_control=sync_control, allow_stop=allow_stop)
+        else:
+            digest = _read_file(source, signature, output)
         if expected_digest is not None and digest != expected_digest:
             raise OSError(f"源文件内容已更改，请重新扫描（{source}）")
         output.flush()
@@ -1013,8 +1168,18 @@ def _write_copy(source: _PinnedFile, signature: _Signature, destination: _Pinned
         raise OSError(f"复制后的内容校验失败（{destination}）")
 
 
-def _staged_copy(source: _PinnedFile, snapshot: FileSnapshot, staged: _PinnedFile) -> None:
-    _write_copy(source, snapshot._signature, staged, staged.open_fd(_CREATE_FILE), snapshot._digest)
+def _staged_copy(
+    source: _PinnedFile, snapshot: FileSnapshot, staged: _PinnedFile,
+    *, sync_control: Optional[SyncControl] = None, allow_stop: bool = False,
+) -> None:
+    fd = staged.open_fd(_CREATE_FILE)
+    if sync_control is not None:
+        _write_copy(
+            source, snapshot._signature, staged, fd, snapshot._digest,
+            sync_control=sync_control, allow_stop=allow_stop,
+        )
+    else:
+        _write_copy(source, snapshot._signature, staged, fd, snapshot._digest)
 
 
 @cache
@@ -1092,6 +1257,17 @@ def _flush_directory(path: Path | _PinnedDirectory, allow_unsupported: bool = Fa
             raise
 
 
+def _check_detached_stat(file: _PinnedFile, snapshot: FileSnapshot) -> None:
+    info = file.lstat()
+    if (
+        _is_link(info)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_size != snapshot.size
+        or info.st_mtime_ns != snapshot.modified_ns
+    ):
+        raise OSError("目标在提交前已被更改，请重新扫描。")
+
+
 def _verify_detached(file: _PinnedFile, snapshot: FileSnapshot) -> None:
     # A move can change inode metadata, especially on exFAT. Check time, size and bytes.
     info = file.lstat()
@@ -1149,7 +1325,7 @@ class _Transfer:
     def finish(self, target: Optional[FileSnapshot] = None) -> None:
         _flush_directory(self.destination.folder, allow_unsupported=True)
         if target is not None:
-            _verify_detached(self.previous, target)
+            _check_detached_stat(self.previous, target)
             self.previous.unlink()
         self.retain = False
 
@@ -1265,11 +1441,15 @@ def _new_run(backup_dir: Path, left_root: Path, right_root: Path) -> Path:
 def _backup(
     target: _PinnedFile, current: FileSnapshot, run: Path, target_side: str,
     *, dir_cache: Optional[_DirectoryNameCache] = None,
+    sync_control: Optional[SyncControl] = None,
 ) -> None:
     resolved, identity = _root(run)
     with _pinned_file(resolved, identity, (target_side, *current._parts), make_parents=True, dir_cache=dir_cache) as archive:
         with _transfer(archive, dir_cache=dir_cache) as transfer:
-            _staged_copy(target, current, transfer.incoming)
+            if sync_control is not None:
+                _staged_copy(target, current, transfer.incoming, sync_control=sync_control, allow_stop=False)
+            else:
+                _staged_copy(target, current, transfer.incoming)
             transfer.publish()
             if dir_cache is not None:
                 dir_cache.record(archive.folder, archive.name)
@@ -1337,20 +1517,25 @@ def _publish_move(old: _Transfer, new: _Transfer, snapshot: FileSnapshot,
             consumed = os.name == "nt" or sys.platform == "darwin"
             if consumed:
                 restore_from = staged
-            _verify_detached(staged, snapshot)
+                _check_detached_stat(staged, snapshot)
+            else:
+                _verify_detached(staged, snapshot)
         else:
             consumed = False
             staged = new.incoming
             _staged_copy(current, snapshot, staged)
 
         reference.folder.check()
-        _verify(reference, ref_snapshot)
+        _check_stat(reference, ref_snapshot)
         current.folder.check()
         destination.folder.check()
         _check_missing(destination)
         _commit_new(staged, destination)
         published = True
-        _verify_detached(destination, snapshot)
+        if consumed:
+            _check_detached_stat(destination, snapshot)
+        else:
+            _verify_detached(destination, snapshot)
         _flush_directory(destination.folder, allow_unsupported=True)
         if not consumed:
             # Detach the actual old name into a private directory before conditionally removing it.
@@ -1361,7 +1546,7 @@ def _publish_move(old: _Transfer, new: _Transfer, snapshot: FileSnapshot,
             restore_from = old.previous
             _verify_detached(old.previous, snapshot)
         reference.folder.check()
-        _verify(reference, ref_snapshot)
+        _check_stat(reference, ref_snapshot)
         destination.folder.check()
         current.folder.check()
         _check_missing(current)
@@ -1398,8 +1583,87 @@ def _publish_move(old: _Transfer, new: _Transfer, snapshot: FileSnapshot,
     old.retain = new.retain = False
 
 
+def _existing_ancestor(path: Path) -> Path:
+    candidate = Path(path).expanduser().absolute()
+    while not candidate.exists() and candidate != candidate.parent:
+        candidate = candidate.parent
+    return candidate
+
+
+def _human_bytes(size: int) -> str:
+    if size < 1024:
+        return f"{size:,} B"
+    value = float(size)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "TB":
+            return f"{value:.1f} {unit}"
+    return f"{value:.1f} TB"
+
+
+def check_disk_space(
+    plan: ScanResult, actions: Mapping[str, Action], backup_dir: Path
+) -> Tuple[str, ...]:
+    """Return human-readable warnings if any target or backup volume lacks sufficient free space."""
+    differences = {item.key: item for item in plan.differences}
+    net_by_role = {"left": 0, "right": 0, "backup": 0}
+    peak_staging = {"left": 0, "right": 0, "backup": 0}
+
+    for key, action in actions.items():
+        item = differences.get(key)
+        if item is None or action in (Action.SKIP, Action.ALIGN_RIGHT, Action.ALIGN_LEFT):
+            continue
+        if action == Action.LEFT_TO_RIGHT and item.left is not None:
+            old_size = item.right.size if item.right is not None else 0
+            net_by_role["right"] += item.left.size - old_size
+            peak_staging["right"] = max(peak_staging["right"], old_size)
+            if item.right is not None:
+                net_by_role["backup"] += item.right.size
+        elif action == Action.RIGHT_TO_LEFT and item.right is not None:
+            old_size = item.left.size if item.left is not None else 0
+            net_by_role["left"] += item.right.size - old_size
+            peak_staging["left"] = max(peak_staging["left"], old_size)
+            if item.left is not None:
+                net_by_role["backup"] += item.left.size
+
+    role_paths = {
+        "left": ("文件夹 ①", plan.left_root),
+        "right": ("文件夹 ②", plan.right_root),
+        "backup": ("旧版本备份目录", _existing_ancestor(backup_dir)),
+    }
+    by_device: Dict[object, list[tuple[str, Path, int, int]]] = {}
+    for role, (label_name, probe_path) in role_paths.items():
+        needed = max(0, net_by_role[role])
+        peak = peak_staging[role]
+        if needed == 0 and peak == 0:
+            continue
+        try:
+            dev_key: object = probe_path.stat().st_dev or str(probe_path)
+        except OSError:
+            continue
+        by_device.setdefault(dev_key, []).append((label_name, probe_path, needed, peak))
+
+    problems = []
+    for entries in by_device.values():
+        probe_path = entries[0][1]
+        try:
+            free = shutil.disk_usage(probe_path).free
+        except OSError:
+            continue
+        total_net = sum(item[2] for item in entries)
+        max_peak = max(item[3] for item in entries)
+        required = total_net + max_peak
+        if required > free:
+            labels = "、".join(item[0] for item in entries)
+            problems.append(
+                f"{labels}所在磁盘剩余空间不足：预计至少需要 {_human_bytes(required)}，当前可用 {_human_bytes(free)}。"
+            )
+    return tuple(problems)
+
+
 def apply_sync(
-    plan: ScanResult, actions: Mapping[str, Action], backup_dir: Path, progress: _Progress = None
+    plan: ScanResult, actions: Mapping[str, Action], backup_dir: Path, progress: _Progress = None,
+    *, control: Optional[SyncControl] = None,
 ) -> SyncResult:
     differences = {item.key: item for item in plan.differences}
     for key, action in actions.items():
@@ -1412,21 +1676,40 @@ def apply_sync(
         return SyncResult(0, 0, (), tuple(FileResult(item.key, Outcome.SKIPPED) for item in plan.differences))
 
     backup_dir = _backup_root(backup_dir, plan.left_root, plan.right_root)
+    if control is not None:
+        planned_bytes = 0
+        for item in plan.differences:
+            act = actions.get(item.key, Action.SKIP)
+            if act == Action.LEFT_TO_RIGHT and item.left is not None:
+                planned_bytes += item.left.size + (item.right.size if item.right is not None else 0)
+            elif act == Action.RIGHT_TO_LEFT and item.right is not None:
+                planned_bytes += item.right.size + (item.left.size if item.left is not None else 0)
+        control.configure(total, planned_bytes)
 
     copied = backed_up = moved = 0
     attempted = 0
+    stopped = False
     errors = []
     files = []
     run = None
     backup_incomplete = False
     dir_cache = _DirectoryNameCache()
-    for item in plan.differences:
+    items = plan.differences
+    for index, item in enumerate(items):
         action = actions.get(item.key, Action.SKIP)
         if action == Action.SKIP:
             files.append(FileResult(item.key, Outcome.SKIPPED))
             continue
+        if control is not None and control.stop_requested:
+            stopped = True
+            for rest in items[index:]:
+                files.append(FileResult(rest.key, Outcome.SKIPPED))
+            break
+
         attempted += 1
         if action in (Action.ALIGN_RIGHT, Action.ALIGN_LEFT):
+            if control is not None:
+                control.start_file(item.relative_path, 0)
             _inform(progress, f"正在整理位置 {attempted:,}/{total:,} · {item.relative_path}")
             if action == Action.ALIGN_RIGHT:
                 outcome, notes = _move_file(
@@ -1440,6 +1723,8 @@ def apply_sync(
                 )
             if outcome == Outcome.MOVED:
                 moved += 1
+            if control is not None:
+                control.finish_file()
             files.append(FileResult(item.key, outcome, tuple(notes)))
             errors.extend(f"{item.relative_path}：{note}" for note in notes)
             continue
@@ -1452,8 +1737,12 @@ def apply_sync(
             source_root, source_id, source = plan.right_root, plan._right_id, item.right
             target_root, target_id, target, target_side = plan.left_root, plan._left_id, item.left, "left"
 
+        if control is not None:
+            control.start_file(item.relative_path, source.size + (target.size if target is not None else 0))
+
         outcome = Outcome.FAILED
         notes = []
+        aborted_by_user = False
         try:
             target_parts = target._parts if target else source._parts
             with (_pinned_file(source_root, source_id, source._parts) as source_path,
@@ -1463,12 +1752,18 @@ def apply_sync(
                     _check_missing(destination)
                 else:
                     _verify(destination, target)
-                _staged_copy(source_path, source, transfer.incoming)
+                if control is not None:
+                    _staged_copy(source_path, source, transfer.incoming, sync_control=control, allow_stop=True)
+                else:
+                    _staged_copy(source_path, source, transfer.incoming)
                 if target is not None:
                     if run is None:
                         run = _new_run(backup_dir, plan.left_root, plan.right_root)
                     try:
-                        _backup(destination, target, run, target_side, dir_cache=dir_cache)
+                        if control is not None:
+                            _backup(destination, target, run, target_side, dir_cache=dir_cache, sync_control=control)
+                        else:
+                            _backup(destination, target, run, target_side, dir_cache=dir_cache)
                     except OSError:
                         backup_incomplete = True
                         raise
@@ -1480,7 +1775,7 @@ def apply_sync(
                 _check_root(target_root, target_id)
                 destination.folder.check()
                 if target is not None:
-                    _verify(destination, target)
+                    _check_stat(destination, target)
                 if target is None:
                     dir_cache.check_fresh(destination.folder)
                 transfer.publish(target)
@@ -1489,8 +1784,23 @@ def apply_sync(
                 copied += 1
                 outcome = Outcome.COPIED
                 transfer.finish(target)
+        except SyncStopped:
+            aborted_by_user = True
+            if control is not None:
+                control.discard_current_file()
         except OSError as error:
+            if control is not None:
+                control.discard_current_file()
             notes.append(str(error))
+
+        if aborted_by_user:
+            stopped = True
+            for rest in items[index:]:
+                files.append(FileResult(rest.key, Outcome.SKIPPED))
+            break
+
+        if control is not None:
+            control.finish_file()
         files.append(FileResult(item.key, outcome, tuple(notes)))
         errors.extend(f"{item.relative_path}：{note}" for note in notes)
 
@@ -1505,4 +1815,4 @@ def apply_sync(
                 _flush_directory(run, allow_unsupported=True)
         except OSError as error:
             errors.append(f"无法标记旧版本归档已完成（{run}，{error}）")
-    return SyncResult(copied, backed_up, tuple(errors), tuple(files), moved=moved)
+    return SyncResult(copied, backed_up, tuple(errors), tuple(files), moved=moved, stopped=stopped)

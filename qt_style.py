@@ -15,6 +15,11 @@ from app_runtime import SETTINGS_FILE
 
 
 THEME_MODES = ("system", "light", "dark")
+IGNORE_PRESETS = (
+    ("Office 临时锁文件", ("~$*", ".~lock.*")),
+    ("开发与构建缓存", (".git/", "node_modules/", "__pycache__/", ".venv/", "venv/")),
+    ("临时与交换文件", ("*.tmp", "*.temp", "*.bak", "*.swp")),
+)
 
 
 @dataclass(frozen=True)
@@ -288,34 +293,94 @@ class _ThemeProxy:
 T = _ThemeProxy(LIGHT_THEME)
 
 
-def load_theme_mode() -> str:
+def _read_settings() -> dict:
     try:
-        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        mode = data.get("theme")
-        if mode in THEME_MODES:
-            return mode
-    except (OSError, ValueError, AttributeError):
+        if SETTINGS_FILE.is_file():
+            loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
+    except (OSError, ValueError):
         pass
-    return "system"
+    return {}
+
+
+def _write_settings(updates: dict) -> None:
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        existing = _read_settings()
+        existing.update(updates)
+        SETTINGS_FILE.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_theme_mode() -> str:
+    mode = _read_settings().get("theme")
+    return mode if mode in THEME_MODES else "system"
 
 
 def save_theme_mode(mode: str) -> None:
     if mode not in THEME_MODES:
         return
-    try:
-        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        existing = {}
-        if SETTINGS_FILE.is_file():
-            try:
-                loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except (OSError, ValueError):
-                pass
-        existing["theme"] = mode
-        SETTINGS_FILE.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+    _write_settings({"theme": mode})
+
+
+def load_recent_pairs(limit: int = 6) -> list[tuple[str, str]]:
+    raw = _read_settings().get("recent_pairs")
+    if not isinstance(raw, list):
+        return []
+    pairs: list[tuple[str, str]] = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        left, right = str(item[0]).strip(), str(item[1]).strip()
+        if not left or not right or left == right or (left, right) in seen:
+            continue
+        seen.add((left, right))
+        pairs.append((left, right))
+        if len(pairs) >= limit:
+            break
+    return pairs
+
+
+def save_recent_pair(left: str, right: str, *, limit: int = 6) -> None:
+    left_s, right_s = str(left).strip(), str(right).strip()
+    if not left_s or not right_s or left_s == right_s:
+        return
+    current = [(l_path, r_path) for l_path, r_path in load_recent_pairs(limit=limit * 2)
+               if (l_path, r_path) != (left_s, right_s)]
+    updated = [(left_s, right_s), *current][:limit]
+    _write_settings({"recent_pairs": [[a, b] for a, b in updated]})
+
+
+def clear_recent_pairs() -> None:
+    _write_settings({"recent_pairs": []})
+
+
+def load_ignore_patterns() -> tuple[str, ...]:
+    raw = _read_settings().get("ignore_patterns")
+    if not isinstance(raw, list):
+        return ()
+    cleaned = []
+    seen = set()
+    for item in raw:
+        text = str(item).strip()
+        if text and not text.startswith("#") and text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    return tuple(cleaned)
+
+
+def save_ignore_patterns(patterns) -> None:
+    cleaned = []
+    seen = set()
+    for item in patterns or ():
+        text = str(item).strip()
+        if text and not text.startswith("#") and text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    _write_settings({"ignore_patterns": cleaned})
 
 
 def resolve_dark_mode(app: QApplication, mode: str) -> bool:
@@ -485,8 +550,14 @@ class RoundedDialog(QDialog):
         close_btn.setAccessibleName("关闭窗口")
         close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         close_btn.clicked.connect(self.reject)
+        self._header_close_btn = close_btn
         header.addWidget(close_btn)
         return header
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "_header_close_btn"):
+            self._header_close_btn.setIcon(interface_icon("close", 14, T.MUTED))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1156,6 +1227,26 @@ def interface_icon(
         path.lineTo(16.5, 19.5)
         path.quadTo(18.5, 19.5, 18.5, 17.5)
         path.lineTo(18.5, 13)
+        painter.drawPath(path)
+    elif name == "stop":
+        painter.drawRoundedRect(QRectF(6.5, 6.5, 11, 11), 2.2, 2.2)
+    elif name == "history":
+        path = QPainterPath()
+        path.arcMoveTo(QRectF(4, 4, 16, 16), 135)
+        path.arcTo(QRectF(4, 4, 16, 16), 135, -295)
+        painter.drawPath(path)
+        line((4.2, 5.2), (4.2, 9.5), (8.5, 9.5))
+        line((12, 8), (12, 12.2), (15, 14))
+    elif name == "filter":
+        line((4, 6), (20, 6), (14, 12.6), (14, 18.5), (10, 19.8), (10, 12.6), (4, 6))
+    elif name == "restore":
+        line((4.5, 9.5), (9, 5))
+        line((4.5, 9.5), (9, 14))
+        path = QPainterPath(QPointF(5, 9.5))
+        path.lineTo(14.5, 9.5)
+        path.quadTo(19.5, 9.5, 19.5, 14.2)
+        path.quadTo(19.5, 19, 14.5, 19)
+        path.lineTo(9.5, 19)
         painter.drawPath(path)
     painter.end()
     return QIcon(pixmap)

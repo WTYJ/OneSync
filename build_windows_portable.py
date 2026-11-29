@@ -20,8 +20,18 @@ from apply_windows_update import APP_FILES, LAUNCHER_NAME, SUPPORTED_LAUNCHERS
 
 PACK_DIRECTORY = "一键同步-Windows-x64"
 UPDATE_DIRECTORY = "一键同步-Windows-x64-程序更新"
+BUILD_KIT_DIRECTORY = "一键同步-Windows构建包"
 PORTABLE_ZIP = "一键同步-Windows-x64-免安装测试包.zip"
 UPDATE_ZIP = "一键同步-Windows-x64-程序更新包.zip"
+BUILD_KIT_ZIP = "一键同步-Windows构建包.zip"
+BUILD_KIT_EXTRAS = (
+    "AGENTS.md",
+    "build-windows.bat",
+    "build_app.py",
+    "start-windows.bat",
+    "requirements-build.txt",
+    "requirements-qt.txt",
+)
 ASSETS = (
     (
         "python-3.13.17-embed-amd64.zip",
@@ -87,7 +97,7 @@ UPDATE_POWERSHELL = (
     "$root = [IO.Path]::GetDirectoryName($picker.FileName); "
     "$python = Join-Path $root 'runtime\\python.exe'; "
     "if ($ui.launchers -notcontains $picker.SafeFileName -or !(Test-Path -LiteralPath $python -PathType Leaf) "
-    "-or !(Test-Path -LiteralPath (Join-Path $root 'runtime\\python313._pth') -PathType Leaf) "
+    "-or !(Test-Path -Path (Join-Path $root 'runtime\\python*._pth') -PathType Leaf) "
     "-or !(Test-Path -LiteralPath (Join-Path $root 'app\\sync_qt.py') -PathType Leaf)) "
     "{ [void][System.Windows.Forms.MessageBox]::Show($ui.unsupported, $ui.title); exit 0 }; "
     "& $python -B (Join-Path $env:ONESYNC_UPDATE_ROOT 'apply_windows_update.py') $picker.FileName; "
@@ -279,27 +289,58 @@ def _add_update(archive: ZipFile, project: Path) -> None:
     archive.writestr(str(root / "先看这里.txt"), UPDATE_INSTRUCTIONS.replace("\n", "\r\n").encode("utf-8-sig"))
 
 
+def _add_build_kit(archive: ZipFile, project: Path) -> None:
+    root = PurePosixPath(BUILD_KIT_DIRECTORY)
+    kit_instructions = f"""{APP_NAME} {APP_VERSION} · Windows 构建包
+
+1. 把这个 ZIP 解压到 Windows 电脑上的本机文件夹。
+2. 安装适用于该电脑的 Python 3.10 或更新版本。
+   官方安装页 https://www.python.org/downloads/windows/
+3. 保持联网，双击解压后的 build-windows.bat。
+4. 等窗口提示 Build complete，再打开 dist 中的 一键同步.exe。
+
+构建依赖安装到解压目录的 .venv。exe 内含运行环境，可单独复制。
+打包版的运行日志和旧版本位于 %LOCALAPPDATA%\\一键同步。
+重新构建前请先关闭正在运行的旧版 exe。
+这个 ZIP 内的源码对应打包时的项目版本。
+"""
+    for extra in BUILD_KIT_EXTRAS:
+        archive.write(project / extra, str(root / extra))
+    for source in APP_FILES:
+        archive.write(project / source, str(root / source))
+    archive.writestr(str(root / "使用说明.txt"), kit_instructions.replace("\n", "\r\n").encode("utf-8-sig"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app-only", action="store_true", help="仅生成用于现有免安装版的小更新包")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--app-only", action="store_true", help="仅生成用于现有免安装版的小更新包")
+    mode.add_argument("--build-kit", action="store_true", help="生成用于在 Windows 本机自构建单文件 exe 的源码构建包")
     options = parser.parse_args()
     project = Path(__file__).resolve().parent
     dist = project / "dist"
     dist.mkdir(exist_ok=True)
     root = PurePosixPath(PACK_DIRECTORY)
     sources = ()
-    if not options.app_only:
-        cache = dist / ".windows-portable-cache"
+    cache = dist / ".windows-portable-cache"
+    if not options.app_only and not options.build_kit:
         cache.mkdir(exist_ok=True)
         sources = tuple(_runtime_asset(cache, *asset) for asset in ASSETS)
-    destination = dist / (UPDATE_ZIP if options.app_only else PORTABLE_ZIP)
+    if options.app_only:
+        destination = dist / UPDATE_ZIP
+    elif options.build_kit:
+        destination = dist / BUILD_KIT_ZIP
+    else:
+        destination = dist / PORTABLE_ZIP
     with TemporaryDirectory(prefix=".windows-portable-", dir=dist) as temporary:
         work = Path(temporary)
         staged = work / destination.name
-        launcher = None if options.app_only else _build_launcher(project, work, cache)
+        launcher = None if (options.app_only or options.build_kit) else _build_launcher(project, work, cache)
         with ZipFile(staged, "w", ZIP_DEFLATED) as archive:
             if options.app_only:
                 _add_update(archive, project)
+            elif options.build_kit:
+                _add_build_kit(archive, project)
             else:
                 for source in APP_FILES:
                     archive.write(project / source, str(root / "app" / source))

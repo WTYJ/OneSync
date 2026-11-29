@@ -548,6 +548,187 @@ class SyncVersionsTests(unittest.TestCase):
             self.assertEqual(count, 1)
             self.assertEqual(trashed, [completed])
 
+    def test_backup_listing_and_verified_restore_archives_replaced_current_file(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            left, right, backup = base / "left", base / "right", base / "backups"
+            left.mkdir()
+            right.mkdir()
+            (left / "note.txt").write_bytes(b"v2-from-left")
+            (right / "note.txt").write_bytes(b"v1-original")
+            os.utime(left / "note.txt", (1_700_000_100, 1_700_000_100))
+            os.utime(right / "note.txt", (1_700_000_000, 1_700_000_000))
+
+            plan = scan(left, right, backup_dir=backup)
+            apply_sync(plan, {plan.differences[0].key: Action.LEFT_TO_RIGHT}, backup)
+            self.assertEqual((right / "note.txt").read_bytes(), b"v2-from-left")
+
+            entries = sync_versions.list_backup_entries(backup)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0].relative_path, "note.txt")
+            self.assertTrue(entries[0].complete)
+
+            # Modify destination again to v3, then restore v1; v3 must be auto-archived!
+            (right / "note.txt").write_bytes(b"v3-user-edited")
+            archived_v3 = sync_versions.restore_backup_entry(entries[0], versions_dir=backup)
+            self.assertIsNotNone(archived_v3)
+            self.assertEqual(archived_v3.read_bytes(), b"v3-user-edited")
+            self.assertEqual((right / "note.txt").read_bytes(), b"v1-original")
+            self.assertEqual(len(sync_versions.list_backup_entries(backup)), 2)
+
+            # Tampered SHA-256 refuses to restore.
+            bad_entry = sync_versions.BackupEntry(**{**entries[0].__dict__, "sha256": "0" * 64})
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                sync_versions.restore_backup_entry(bad_entry, versions_dir=backup)
+
+    def test_prune_old_logs_retains_latest_sessions_and_preserves_active_file(self):
+        import app_runtime
+
+        with TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            active = log_dir / "active.log"
+            active.write_text("current", encoding="utf-8")
+            created = []
+            for idx in range(6):
+                p = log_dir / f"20261129-00000{idx}.log"
+                p.write_text(f"log-{idx}", encoding="utf-8")
+                os.utime(p, (1_700_000_000 + idx, 1_700_000_000 + idx))
+                created.append(p)
+            removed = app_runtime.prune_old_logs(log_dir, keep=4, preserve=active)
+            self.assertEqual(removed, 3)
+            self.assertTrue(active.is_file())
+            remaining = sorted(p.name for p in log_dir.glob("2026*.log"))
+            self.assertEqual(remaining, [p.name for p in created[3:]])
+
+    def test_windows_trash_session_batches_multiple_folders_into_one_operation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b1, b2 = root / "run-1", root / "run-2"
+            b1.mkdir()
+            b2.mkdir()
+            calls = []
+
+            class FakeWinDLL:
+                def __init__(self, name):
+                    self.name = name
+                    self.CoInitializeEx = mock.Mock(side_effect=self._co_init)
+                    self.CoCreateInstance = mock.Mock(side_effect=self._co_create)
+                    self.CoUninitialize = mock.Mock(side_effect=lambda: calls.append("CoUninitialize"))
+                    self.SHCreateItemFromParsingName = mock.Mock(side_effect=self._sh_create)
+
+                def _co_init(self, _pv, _coinit):
+                    calls.append("CoInitializeEx")
+                    return sync_versions._RPC_E_CHANGED_MODE  # Already MTA: must not fail or CoUninitialize
+
+                def _co_create(self, _clsid, _unk, _ctx, _iid, out_ptr):
+                    calls.append("CoCreateInstance")
+                    out_ptr._obj.value = 1001
+                    return 0
+
+                def _sh_create(self, path_str, _ctx, _iid, out_ptr):
+                    calls.append(("SHCreateItem", path_str))
+                    out_ptr._obj.value = 2002
+                    return 0
+
+            def fake_vtable_call(_obj, index, _res_type, _arg_types, *args):
+                calls.append(("vtable", index, args))
+                if index == 21:  # PerformOperations
+                    b1.rmdir()
+                    b2.rmdir()
+                elif index == 22:  # GetAnyOperationsAborted
+                    args[0]._obj.value = 0
+                return 0
+
+            fake_wintypes = mock.MagicMock()
+            fake_wintypes.BOOL = sync_versions.ctypes.c_int
+            fake_wintypes.DWORD = sync_versions.ctypes.c_uint32
+            fake_wintypes.ULONG = sync_versions.ctypes.c_uint32
+            fake_wintypes.HWND = sync_versions.ctypes.c_void_p
+            fake_wintypes.LPCWSTR = sync_versions.ctypes.c_wchar_p
+
+            with (mock.patch.object(sync_versions.ctypes, "WinDLL", side_effect=FakeWinDLL, create=True),
+                  mock.patch.dict("sys.modules", {"ctypes.wintypes": fake_wintypes}),
+                  mock.patch.object(sync_versions.ctypes, "cast") as fake_cast):
+                # Intercept `call()` vtable dispatch cleanly via WINFUNCTYPE replacement.
+                def fake_winfunctype(res_type, *arg_types):
+                    def wrapper(func_tag):
+                        index = func_tag
+                        return lambda obj, *a: fake_vtable_call(obj, index, res_type, arg_types, *a)
+                    return wrapper
+
+                fake_cast.return_value.contents = list(range(30))
+                with mock.patch.object(sync_versions.ctypes, "WINFUNCTYPE", side_effect=fake_winfunctype, create=True):
+                    with sync_versions._windows_trash_session(owner_hwnd=999) as move_item:
+                        move_item(b1)
+                        move_item(b2)
+
+            vtable_indices = [entry[1] for entry in calls if isinstance(entry, tuple) and entry[0] == "vtable"]
+            self.assertEqual(vtable_indices.count(18), 2)  # 2 DeleteItem calls queued
+            self.assertEqual(vtable_indices.count(21), 1)  # Only 1 PerformOperations transaction!
+            self.assertIn(6, vtable_indices)               # SetOwnerWindow bound
+            self.assertNotIn("CoUninitialize", calls)      # Balanced when RPC_E_CHANGED_MODE
+
+    @unittest.skipIf(QApplication is None, "PySide6 is not installed in this Python environment")
+    def test_renamed_relocation_multiselect_space_recent_ignore_and_dialogs(self):
+        import qt_dialogs
+        import qt_style
+        import sync_qt
+
+        _app = QApplication.instance() or sync_qt.create_application("light")
+        sync_qt.apply_theme(_app, "light")
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            settings_path = base / "settings.json"
+            with mock.patch.object(qt_style, "SETTINGS_FILE", settings_path):
+                qt_style.save_recent_pair("/tmp/a", "/tmp/b")
+                qt_style.save_ignore_patterns(("~$*", ".git/"))
+                self.assertEqual(qt_style.load_recent_pairs(), [("/tmp/a", "/tmp/b")])
+                self.assertEqual(qt_style.load_ignore_patterns(), ("~$*", ".git/"))
+
+                left, right, backup = base / "l", base / "r", base / "b"
+                left.mkdir()
+                right.mkdir()
+                (left / "合同-最终版.docx").write_bytes(b"contract-content")
+                (right / "合同-草稿.docx").write_bytes(b"contract-content")
+                (left / "a.txt").write_bytes(b"1")
+                (left / "b.txt").write_bytes(b"2")
+                (left / "~$ignored.docx").write_bytes(b"lock")
+
+                window = sync_qt.SyncWindow(backup_dir=backup)
+                self.addCleanup(window.close)
+                window.left_card.set_folder(left)
+                window.right_card.set_folder(right)
+                plan = scan(left, right, backup_dir=backup, ignore_patterns=window.ignore_patterns)
+                window._show_plan(plan, select_filename="合同-最终版.docx")
+
+                # Renamed relocated item shows both names in table primary text and detail bar.
+                self.assertEqual(window.model.rowCount(), 3)
+                self.assertIn("合同-最终版.docx", window.detail_text.full_text)
+                self.assertIn("合同-草稿.docx", window.detail_text.full_text)
+
+                # Multi-row selection + Space toggle unchecks and re-checks selected ready rows.
+                window.filter_buttons["left"].click()
+                self.assertEqual(window.proxy.rowCount(), 2)
+                window.table.selectAll()
+                window._toggle_selected_rows()
+                self.assertEqual(window.model.counts()[0], 0)
+                window._toggle_selected_rows()
+                self.assertEqual(window.model.counts()[0], 2)
+
+                # LogDialog and IgnoreRulesDialog instantiate and operate cleanly.
+                log_file = base / "session.log"
+                log_file.write_text("hello log", encoding="utf-8")
+                log_dlg = qt_dialogs.LogDialog(window, log_file=log_file, log_dir=base)
+                self.addCleanup(log_dlg.close)
+                self.assertIn("hello log", log_dlg.viewer.toPlainText())
+
+                ign_dlg = qt_dialogs.IgnoreRulesDialog(window, window.ignore_patterns)
+                self.addCleanup(ign_dlg.close)
+                ign_dlg._append_preset(("*.tmp",))
+                ign_dlg._save()
+                self.assertIn("*.tmp", ign_dlg.result_patterns)
+
 
 if __name__ == "__main__":
     unittest.main()

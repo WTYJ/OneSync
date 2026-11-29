@@ -85,3 +85,32 @@ class WindowsPortableUpdateTests(unittest.TestCase):
         apply_update(launcher, self.payload)
         output = subprocess.check_output([sys.executable, "-B", str(app / ENTRY_NAME)], text=True)
         self.assertEqual(output.strip(), "updated")
+
+    def test_app_files_manifest_includes_all_imported_local_modules(self):
+        import ast
+
+        project = Path(__file__).resolve().parent
+        local_modules = {
+            p.stem: p.name
+            for p in project.glob("*.py")
+            if not p.name.startswith(("test_", "build_"))
+        }
+        discovered = set()
+        queue = [ENTRY_NAME]
+        while queue:
+            filename = queue.pop()
+            if filename in discovered:
+                continue
+            discovered.add(filename)
+            tree = ast.parse((project / filename).read_text(encoding="utf-8"), filename=filename)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [alias.name.split(".")[0] for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    names = [node.module.split(".")[0]]
+                else:
+                    continue
+                for mod in names:
+                    if mod in local_modules and local_modules[mod] not in discovered:
+                        queue.append(local_modules[mod])
+        self.assertTrue(discovered.issubset(set(APP_FILES)), f"Missing from APP_FILES: {discovered - set(APP_FILES)}")

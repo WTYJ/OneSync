@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
+          - os: ubuntu-latest
+            python-version: "3.12"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-*.txt
+
+      - name: Install Linux headless Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libfontconfig1 libgl1 libglib2.0-0 libdbus-1-3 libxkbcommon0
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-qt.txt
+
+      - name: Run full unit test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest -v
+
+      - name: Run engine tests on case-sensitive APFS & exFAT volumes (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cs_dmg=$(mktemp -u /tmp/onesync-cs-XXXXXX).dmg
+          exfat_dmg=$(mktemp -u /tmp/onesync-exfat-XXXXXX).dmg
+          cs_mnt=$(mktemp -d /tmp/onesync-cs-mnt-XXXXXX)
+          exfat_mnt=$(mktemp -d /tmp/onesync-exfat-mnt-XXXXXX)
+          cleanup() {
+            hdiutil detach "$cs_mnt" -force >/dev/null 2>&1 || true
+            hdiutil detach "$exfat_mnt" -force >/dev/null 2>&1 || true
+            rm -rf "$cs_dmg" "$exfat_dmg" "$cs_mnt" "$exfat_mnt"
+          }
+          trap cleanup EXIT
+          hdiutil create -size 64m -fs "Case-sensitive APFS" -volname OneSyncCS "$cs_dmg" >/dev/null
+          hdiutil attach "$cs_dmg" -mountpoint "$cs_mnt" -nobrowse >/dev/null
+          TMPDIR="$cs_mnt" python -m unittest test_sync_engine -v
+
+          hdiutil create -size 64m -fs "ExFAT" -volname ONESYNCEX "$exfat_dmg" >/dev/null
+          hdiutil attach "$exfat_dmg" -mountpoint "$exfat_mnt" -nobrowse >/dev/null
+          TMPDIR="$exfat_mnt" python -m unittest test_sync_engine.SyncEngineTests.test_unicode_nfc_and_nfd_pair_symmetrically_without_duplicate_copy -v

@@ -75,8 +75,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, wchar_t *arguments, 
     if (!CreateProcessW(python, command, NULL, NULL, FALSE, 0, NULL, folder, &startup, &process))
         return show_system_error();
     CloseHandle(process.hThread);
+    WaitForInputIdle(process.hProcess, 3000);
     DWORD status = 0;
-    BOOL failed = WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0 &&
+    BOOL failed = WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0 &&
                   GetExitCodeProcess(process.hProcess, &status) && status != 0;
     CloseHandle(process.hProcess);
     if (failed)

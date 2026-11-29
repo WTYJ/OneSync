@@ -15,8 +15,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import sync_engine
-from scan_progress import ScanCancelled, ScanControl
-from sync_engine import Action, Outcome, apply_sync, scan
+from scan_progress import ScanCancelled, ScanControl, SyncControl
+from sync_engine import Action, Outcome, apply_sync, check_disk_space, scan
 
 
 BASE_TIME_NS = 1_700_000_000_000_000_000
@@ -1098,6 +1098,193 @@ class SyncEngineTests(unittest.TestCase):
         self.assertEqual(result2.copied, 1)
         self.assertTrue(result2.errors)
         self.assertEqual((self.right / "batch" / "z1.txt").read_bytes(), b"external-z1")
+
+    def test_scan_cancel_while_paused_clears_paused_state(self):
+        control = ScanControl()
+        control.pause()
+        self.assertIn(control.snapshot().pause_state, ("pausing", "paused"))
+        control.cancel()
+        self.assertEqual(control.snapshot().pause_state, "running")
+
+    def test_windows_cloud_hydrated_reparse_allows_scan_and_sync_while_unhydrated_is_skipped(self):
+        hydrated_left = self.write_file(self.left, "onedrive/report.txt", b"cloud-hydrated", BASE_TIME_NS + TEN_SECONDS_NS)
+        self.write_file(self.left, "onedrive/offline.txt", b"placeholder")
+        self.write_file(self.right, "onedrive/report.txt", b"older-local", BASE_TIME_NS)
+
+        real_lstat = Path.lstat
+        real_fstat = os.fstat
+
+        def fake_lstat(path_obj):
+            info = real_lstat(path_obj)
+            attrs = getattr(info, "st_file_attributes", 0)
+            tag = 0
+            path_str = str(path_obj)
+            if "offline.txt" in path_str:
+                attrs |= stat.FILE_ATTRIBUTE_REPARSE_POINT | sync_engine._FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                tag = 0x9000001A
+            elif "onedrive" in path_str:
+                attrs |= stat.FILE_ATTRIBUTE_REPARSE_POINT
+                tag = 0x9000001A  # IO_REPARSE_TAG_CLOUD
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                st_ctime_ns=info.st_ctime_ns, st_birthtime_ns=info.st_ctime_ns,
+                st_file_attributes=attrs, st_reparse_tag=tag,
+            )
+
+        def fake_fstat(fd):
+            # Real Windows GetFileInformationByHandle sets FILE_ATTRIBUTE_REPARSE_POINT with st_reparse_tag=0.
+            info = real_fstat(fd)
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                st_ctime_ns=info.st_ctime_ns, st_birthtime_ns=info.st_ctime_ns,
+                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT, st_reparse_tag=0,
+            )
+
+        windows_os = SimpleNamespace(**vars(os))
+        windows_os.name = "nt"
+        windows_os.O_NOFOLLOW = 0
+        windows_os.stat = lambda p, *a, **kw: fake_lstat(Path(p))
+        windows_os.fstat = fake_fstat
+
+        open_reparse_flags = []
+
+        def fake_open_scan(path_obj, sequential, *, open_reparse=True):
+            open_reparse_flags.append(open_reparse)
+            return os.open(path_obj, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+        def fake_pin(path_obj, stack, *, open_reparse=True):
+            # Simulate Access Denied on high-level ancestor above sync root to verify tolerance.
+            if path_obj == self.workspace.parent:
+                raise PermissionError("traverse-only parent")
+
+        with (mock.patch.object(sync_engine, "os", windows_os),
+              mock.patch.object(Path, "lstat", new=fake_lstat),
+              mock.patch.object(sync_engine, "_pin_windows_directory", side_effect=fake_pin),
+              mock.patch.object(sync_engine, "_set_windows_file_time", side_effect=lambda fd, ns: os.utime(fd, ns=(ns, ns))),
+              mock.patch.object(sync_engine, "_open_windows_scan_file", side_effect=fake_open_scan)):
+            plan = scan(self.left, self.right)
+            self.assertEqual([d.relative_path for d in plan.differences], ["onedrive/report.txt"])
+            self.assertTrue(any("云盘占位文件" in issue for issue in plan.issues))
+            self.assertIn(False, open_reparse_flags)
+            result = apply_sync(plan, {plan.differences[0].key: Action.LEFT_TO_RIGHT}, self.backup)
+
+        self.assertEqual((result.copied, result.backed_up, result.errors), (1, 1, ()))
+        self.assertEqual((self.right / "onedrive/report.txt").read_bytes(), hydrated_left.read_bytes())
+
+    def test_unicode_nfc_and_nfd_pair_symmetrically_without_duplicate_copy(self):
+        nfc_name = "caf\u00e9.txt"
+        nfd_name = "cafe\u0301.txt"
+        self.assertNotEqual(nfc_name, nfd_name)
+        self.write_file(self.left, nfc_name, b"same-bytes", BASE_TIME_NS)
+        self.write_file(self.right, nfd_name, b"same-bytes", BASE_TIME_NS)
+
+        plan = scan(self.left, self.right)
+        self.assertEqual(plan.identical_count, 1)
+        self.assertEqual(plan.differences, ())
+        self.assertEqual(plan.issues, ())
+
+        # Different contents pair as a version update and preserve each side's native spelling.
+        self.write_file(self.left, nfc_name, b"updated-from-nfc", BASE_TIME_NS + TEN_SECONDS_NS)
+        plan2 = scan(self.left, self.right)
+        (diff,) = plan2.differences
+        self.assertIsNotNone(diff.left)
+        self.assertIsNotNone(diff.right)
+        result = apply_sync(plan2, {diff.key: Action.LEFT_TO_RIGHT}, self.backup)
+        self.assertEqual((result.copied, result.backed_up, result.errors), (1, 1, ()))
+        self.assertEqual(len(list(self.right.iterdir())), 1)
+        self.assertEqual(next(self.right.iterdir()).read_bytes(), b"updated-from-nfc")
+
+    def test_ignore_patterns_skip_matching_entries_but_preserve_recovery_locks(self):
+        self.write_file(self.left, "keep.txt", b"keep")
+        self.write_file(self.left, "~$temp.docx", b"office-lock")
+        self.write_file(self.left, ".git/config", b"git-data")
+        self.write_file(self.left, "sub/cache.tmp", b"temp")
+        journal = self.right / (sync_engine._TRANSFER_PREFIX + sync_engine._journal_key("locked.txt"))
+        journal.mkdir()
+        (journal / sync_engine._RECORD).write_text("locked.txt", encoding="utf-8")
+        self.write_file(self.left, "locked.txt", b"blocked-by-recovery")
+
+        plan = scan(
+            self.left, self.right,
+            ignore_patterns=("~$*", ".git/", "*.tmp", ".*"),
+        )
+        self.assertEqual([d.relative_path for d in plan.differences], ["keep.txt"])
+        self.assertGreaterEqual(plan.ignored_files, 3)
+        self.assertTrue(any("locked.txt" in issue and "未完成的复制" in issue for issue in plan.issues))
+
+    def test_overwrite_and_move_avoid_redundant_full_reads(self):
+        self.write_file(self.left, "over.bin", b"N" * 4096, BASE_TIME_NS + TEN_SECONDS_NS)
+        target = self.write_file(self.right, "over.bin", b"O" * 4096, BASE_TIME_NS)
+        self.write_file(self.left, "moved/item.bin", b"M" * 4096, BASE_TIME_NS)
+        self.write_file(self.right, "item.bin", b"M" * 4096, BASE_TIME_NS)
+        plan = scan(self.left, self.right)
+
+        real_read = sync_engine._read_file
+        reads_by_name = {}
+
+        def spy_read(path, *args, **kwargs):
+            key = Path(str(path)).name
+            reads_by_name[key] = reads_by_name.get(key, 0) + 1
+            return real_read(path, *args, **kwargs)
+
+        actions = {
+            d.key: (Action.ALIGN_RIGHT if d.is_relocated else Action.LEFT_TO_RIGHT)
+            for d in plan.differences
+        }
+        with mock.patch.object(sync_engine, "_read_file", side_effect=spy_read):
+            result = apply_sync(plan, actions, self.backup)
+
+        self.assertEqual((result.copied, result.moved, result.errors), (1, 1, ()))
+        self.assertEqual(target.read_bytes(), b"N" * 4096)
+        # Relocated atomic move reads reference once and moving file once (2 total, down from 6).
+        self.assertEqual(reads_by_name.get("item.bin"), 2)
+        # Overwrite reads `previous` only once in publish (not re-read in finish or twice before publish).
+        self.assertEqual(reads_by_name.get("previous"), 1)
+
+    def test_sync_control_tracks_progress_and_stops_cleanly_during_staging(self):
+        chunk = b"X" * (sync_engine._BLOCK_SIZE * 2)
+        self.write_file(self.left, "01-first.bin", b"first-done")
+        self.write_file(self.left, "02-large.bin", chunk)
+        self.write_file(self.left, "03-later.bin", b"never-started")
+        plan = scan(self.left, self.right)
+        actions = {d.key: d.suggested for d in plan.differences}
+
+        control = SyncControl()
+        real_advance = control.advance_bytes
+
+        def stop_mid_large(size, *, allow_stop=False):
+            real_advance(size, allow_stop=allow_stop)
+            if control.snapshot().path == "02-large.bin":
+                control.stop()
+
+        with mock.patch.object(control, "advance_bytes", side_effect=stop_mid_large):
+            result = apply_sync(plan, actions, self.backup, control=control)
+
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.copied, 1)
+        self.assertEqual(result.errors, ())
+        outcomes = {f.key: f.outcome for f in result.files}
+        self.assertEqual(outcomes["01-first.bin"], Outcome.COPIED)
+        self.assertEqual(outcomes["02-large.bin"], Outcome.SKIPPED)
+        self.assertEqual(outcomes["03-later.bin"], Outcome.SKIPPED)
+        self.assertTrue((self.right / "01-first.bin").is_file())
+        self.assertFalse((self.right / "02-large.bin").exists())
+        self.assertEqual(list(self.right.glob(sync_engine._TEMP_PREFIX + "*")), [])
+
+    def test_check_disk_space_flags_insufficient_free_bytes(self):
+        self.write_file(self.left, "big.bin", b"A" * 2048)
+        plan = scan(self.left, self.right)
+        actions = {plan.differences[0].key: Action.LEFT_TO_RIGHT}
+
+        with mock.patch("sync_engine.shutil.disk_usage", return_value=SimpleNamespace(total=4096, used=3500, free=596)):
+            warnings = check_disk_space(plan, actions, self.backup)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("空间不足", warnings[0])
+
+        with mock.patch("sync_engine.shutil.disk_usage", return_value=SimpleNamespace(total=10**9, used=0, free=10**9)):
+            self.assertEqual(check_disk_space(plan, actions, self.backup), ())
 
 
 if __name__ == "__main__":

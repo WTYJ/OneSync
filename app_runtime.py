@@ -4,11 +4,12 @@ from datetime import datetime
 import logging
 import os
 from pathlib import Path
+import stat
 import sys
 
 
 APP_NAME = "一键同步"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 APP_REPO = "WTYJ/OneSync"
 APP_REPO_URL = f"https://github.com/{APP_REPO}"
 APP_RELEASES_URL = f"{APP_REPO_URL}/releases"
@@ -29,11 +30,45 @@ else:
     APP_DATA_DIR = Path.home() / ".local" / "share" / APP_NAME
 
 SETTINGS_FILE = APP_DATA_DIR / "settings.json"
-LOG_FILE = APP_DATA_DIR / "日志" / f"{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}.log"
+LOG_DIR = APP_DATA_DIR / "日志"
+LOG_FILE = LOG_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}.log"
+MAX_LOG_FILES = 30
 LOG = logging.getLogger("one_sync")
 LOG.addHandler(logging.NullHandler())
 LOG.propagate = False
 _LOGGING_CONFIGURED = False
+
+
+def prune_old_logs(log_dir: Path = LOG_DIR, *, keep: int = MAX_LOG_FILES, preserve: Path = LOG_FILE) -> int:
+    """Remove older plain `.log` files in `log_dir` beyond the `keep` newest sessions."""
+    if keep < 1:
+        return 0
+    try:
+        entries = []
+        with os.scandir(log_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".log"):
+                    continue
+                path = Path(entry.path)
+                if path == preserve:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                    continue
+                entries.append((info.st_mtime_ns, entry.name, path))
+    except OSError:
+        return 0
+
+    entries.sort(reverse=True)
+    limit = max(0, keep - 1)
+    removed = 0
+    for _, _, old_path in entries[limit:]:
+        try:
+            old_path.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def configure_logging():
@@ -49,6 +84,7 @@ def configure_logging():
         LOG.addHandler(console)
     try:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        prune_old_logs(LOG_FILE.parent, keep=MAX_LOG_FILES, preserve=LOG_FILE)
         log_file = logging.FileHandler(LOG_FILE, encoding="utf-8", errors="backslashreplace")
     except OSError as error:
         LOG.warning("无法创建运行日志 · %s", error)

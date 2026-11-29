@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import ceil
-from threading import Condition, Event
+from threading import Condition, Event, Lock
 from time import monotonic
 from typing import Optional
 
@@ -77,6 +77,9 @@ class ScanControl:
     def cancel(self):
         with self._condition:
             self._cancelled = True
+            if self._pause_started is not None:
+                self._paused_time += monotonic() - self._pause_started
+                self._pause_started = None
             self._running.set()
             self._condition.notify_all()
 
@@ -177,3 +180,113 @@ class ScanControl:
                 remaining = ceil((total_work - work) * elapsed / work)
             done, total = (self._checked, self._files) if self._phase == "hashing" else (self._compared, self._paths)
             return ScanProgress(self._phase, done, total, fraction, remaining, self._path, pause_state)
+
+
+@dataclass(frozen=True)
+class SyncProgress:
+    done_files: int
+    total_files: int
+    done_bytes: int
+    total_bytes: int
+    fraction: float
+    bytes_per_second: Optional[float]
+    remaining_seconds: Optional[int]
+    path: str
+    stopping: bool
+
+
+class SyncStopped(Exception):
+    """Raised when the user requests stopping sync at a safe staging boundary."""
+
+
+class SyncControl:
+    """Thread-safe byte progress tracker and safe cooperative stop controller for `apply_sync`."""
+
+    def __init__(self, total_files: int = 0, total_bytes: int = 0):
+        self._lock = Lock()
+        self._started = monotonic()
+        self._total_files = max(0, total_files)
+        self._total_bytes = max(0, total_bytes)
+        self._done_files = 0
+        self._done_bytes = 0
+        self._file_planned = 0
+        self._file_done = 0
+        self._path = ""
+        self._stopping = False
+
+    def configure(self, total_files: int, total_bytes: int) -> None:
+        with self._lock:
+            self._started = monotonic()
+            self._total_files = max(0, total_files)
+            self._total_bytes = max(0, total_bytes)
+            self._done_files = 0
+            self._done_bytes = 0
+            self._file_planned = 0
+            self._file_done = 0
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopping = True
+
+    @property
+    def stop_requested(self) -> bool:
+        with self._lock:
+            return self._stopping
+
+    def check_stop(self) -> None:
+        if self.stop_requested:
+            raise SyncStopped("已停止后续文件同步。")
+
+    def start_file(self, path: str, planned_bytes: int = 0) -> None:
+        with self._lock:
+            self._path = path
+            self._file_planned = max(0, planned_bytes)
+            self._file_done = 0
+
+    def advance_bytes(self, size: int, *, allow_stop: bool = False) -> None:
+        if allow_stop and self.stop_requested:
+            raise SyncStopped("已停止后续文件同步。")
+        if size <= 0:
+            return
+        with self._lock:
+            remaining_in_file = max(0, self._file_planned - self._file_done)
+            counted = min(size, remaining_in_file) if self._file_planned else 0
+            self._file_done += counted
+            self._done_bytes += counted
+
+    def discard_current_file(self) -> None:
+        with self._lock:
+            self._done_bytes = max(0, self._done_bytes - self._file_done)
+            self._file_done = 0
+            self._file_planned = 0
+
+    def finish_file(self) -> None:
+        with self._lock:
+            if self._file_planned > self._file_done:
+                self._done_bytes += self._file_planned - self._file_done
+            self._file_done = self._file_planned
+            self._done_files += 1
+
+    def snapshot(self) -> SyncProgress:
+        with self._lock:
+            total_work = self._total_bytes + self._total_files * _FILE_WORK
+            done_work = self._done_bytes + self._done_files * _FILE_WORK
+            fraction = min(1.0, done_work / total_work) if total_work > 0 else 1.0
+            elapsed = max(0.0, monotonic() - self._started)
+            bps = (self._done_bytes / elapsed) if (elapsed >= 0.25 and self._done_bytes > 0) else None
+            remaining = None
+            if done_work >= total_work:
+                remaining = 0
+            elif elapsed >= 0.5 and fraction >= 0.002 and done_work > 0:
+                remaining = ceil((total_work - done_work) * elapsed / done_work)
+            return SyncProgress(
+                done_files=self._done_files,
+                total_files=self._total_files,
+                done_bytes=self._done_bytes,
+                total_bytes=self._total_bytes,
+                fraction=fraction,
+                bytes_per_second=bps,
+                remaining_seconds=remaining,
+                path=self._path,
+                stopping=self._stopping,
+            )

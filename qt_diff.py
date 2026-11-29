@@ -120,13 +120,14 @@ def _build_row_display(difference) -> _RowDisplay:
         right_folder, _, right_name = difference.right_relative_path.rpartition("/")
         renamed = left_name != right_name
         size_text = _format_size(left.size)
-        subtitle = f"① {left_name} ↔ ② {right_name} · {size_text}" if renamed else f"内容一致 · {size_text}"
+        primary_name = f"① {left_name} ↔ ② {right_name}" if renamed else left_name
+        subtitle = f"内容一致 · 文件名已变更 · {size_text}" if renamed else f"内容一致 · {size_text}"
         left_loc = (f"{left_folder}/{left_name}" if left_folder else left_name) if renamed else (f"{left_folder}/" if left_folder else "根目录")
         right_loc = (f"{right_folder}/{right_name}" if right_folder else right_name) if renamed else (f"{right_folder}/" if right_folder else "根目录")
         return _RowDisplay(
             folder=subtitle,
-            filename=left_name,
-            filename_cf=left_name.casefold(),
+            filename=primary_name,
+            filename_cf=f"{left_name.casefold()} {right_name.casefold()}" if renamed else left_name.casefold(),
             left_date=left_loc,
             left_size=_format_date(left.modified_ns, "%Y-%m-%d %H:%M"),
             right_date=right_loc,
@@ -587,7 +588,9 @@ class SideHeaderView(QHeaderView):
 
 
 class DiffTableView(QTableView):
-    """Table view with smooth full-row hover highlights and interactive pointer feedback."""
+    """Table view with smooth full-row hover highlights, multi-select Space toggle, and context menu."""
+
+    space_toggle_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -595,6 +598,15 @@ class DiffTableView(QTableView):
         self.hovered_col = -1
         self.setMouseTracking(True)
         self.setHorizontalHeader(SideHeaderView(Qt.Orientation.Horizontal, self))
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            selected = self.selectionModel().selectedRows() if self.selectionModel() is not None else []
+            if len(selected) > 1 or (len(selected) == 1 and self.currentIndex().column() not in (_ACTION_COLUMN, INCLUDE_COLUMN)):
+                self.space_toggle_requested.emit()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def _refresh_row(self, row):
         if row >= 0 and self.model() is not None and row < self.model().rowCount():

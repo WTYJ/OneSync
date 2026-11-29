@@ -250,6 +250,47 @@ class AppUpdaterTests(unittest.TestCase):
             output = subprocess.check_output([sys.executable, "-B", str(app_dir / "sync_qt.py")], text=True)
             self.assertEqual(output.strip(), "v1.4.0-ok")
 
+    def test_body_checksums_parse_binary_star_and_markdown_backticks(self):
+        sha1 = "1" * 64
+        sha2 = "2" * 64
+        body = (
+            f"{sha1} *OneSync-1.5.0-macOS-arm64.zip\n"
+            f"`{sha2}`  `OneSync-1.5.0-Windows-x64-update.zip`\n"
+        )
+        parsed = app_updater._body_checksums(body)
+        self.assertEqual(parsed["OneSync-1.5.0-macOS-arm64.zip"], sha1)
+        self.assertEqual(parsed["OneSync-1.5.0-Windows-x64-update.zip"], sha2)
+
+    def test_portable_update_supports_future_python_pth_and_isolates_removed_app_files(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "一键同步-Windows-x64"
+            app_dir, runtime = root / "app", root / "runtime"
+            app_dir.mkdir(parents=True)
+            runtime.mkdir(parents=True)
+            launcher = root / "一键同步.exe"
+            launcher.write_bytes(b"exe")
+            (app_dir / "sync_qt.py").write_text("print('old')\n", encoding="utf-8")
+            (app_dir / "stale_removed.py").write_text("STALE = True\n", encoding="utf-8")
+            (runtime / "python.exe").write_bytes(b"py")
+            (runtime / "python314._pth").write_text("python314.zip\n", encoding="utf-8")
+
+            self.assertEqual(app_updater.find_portable_launcher(app_dir / "sync_qt.py"), launcher.resolve())
+
+            inner_buf = BytesIO()
+            with ZipFile(inner_buf, "w") as inner:
+                inner.writestr("app_runtime.py", "APP_VERSION = '1.5.0'\n")
+                inner.writestr(
+                    "sync_qt.py",
+                    "try:\n    import stale_removed\n    print('leaked')\nexcept ModuleNotFoundError:\n    print('isolated')\n",
+                )
+            update_zip = Path(tmp) / "update.zip"
+            with ZipFile(update_zip, "w") as outer:
+                outer.writestr("pkg/program.zip", inner_buf.getvalue())
+            digest = hashlib.sha256(update_zip.read_bytes()).hexdigest()
+            app_updater.apply_windows_portable_update(update_zip, launcher, expected_sha256=digest)
+            output = subprocess.check_output([sys.executable, "-B", str(app_dir / "sync_qt.py")], text=True)
+            self.assertEqual(output.strip(), "isolated")
+
 
 if __name__ == "__main__":
     unittest.main()

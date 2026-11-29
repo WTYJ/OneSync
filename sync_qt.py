@@ -3,25 +3,27 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from enum import Enum
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from time import monotonic
 
 from PySide6 import __version__ as PYSIDE_VERSION
-from PySide6.QtCore import QObject, QPoint, QRect, QSignalBlocker, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QShortcut
+from PySide6.QtCore import QObject, QPoint, QSignalBlocker, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QFrame,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSplitter, QSplitterHandle, QStackedWidget,
+    QAbstractItemView, QApplication, QButtonGroup, QFrame,
+    QHBoxLayout, QHeaderView, QMainWindow,
+    QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 
 from app_runtime import (
-    APP_NAME, APP_RELEASES_URL, APP_REPO, APP_REPO_URL, APP_VERSION, LOG, LOG_FILE,
+    APP_NAME, APP_RELEASES_URL, APP_REPO, APP_REPO_URL, APP_VERSION, LOG, LOG_DIR, LOG_FILE,
     configure_logging, runtime_mode_label,
 )
 from app_updater import (
@@ -29,17 +31,33 @@ from app_updater import (
     fetch_latest_release, find_portable_launcher, format_release_notes, format_size,
     is_newer_version, reveal_in_file_manager, select_asset,
 )
+from qt_dialogs import (
+    CompactElidedLabel, FolderCard, HairlineSplitter, IgnoreRulesDialog, LogDialog,
+    OperationSignals, SearchField, SingleLineLabel, VersionsDialog,
+    button, label, show_message_dialog, show_report_dialog,
+)
 from qt_diff import (
     ActionDelegate, DifferenceDelegate, DifferenceModel, DiffTableView, INCLUDE_COLUMN, SORT_ROLE, SyncCheckDelegate,
 )
 from qt_folders import FolderTree, in_folder
 from qt_style import (
     ButtonFocusFilter, FilterTab, RoundedDialog, RoundedMenu, T,
-    app_icon_pixmap, apply_theme, interface_icon, load_theme_mode, repolish, save_theme_mode,
+    app_icon_pixmap, apply_theme, clear_recent_pairs, interface_icon,
+    load_ignore_patterns, load_recent_pairs, load_theme_mode, repolish,
+    save_ignore_patterns, save_recent_pair, save_theme_mode,
 )
-from scan_progress import ScanControl
-from sync_engine import Action, Outcome, apply_sync, scan
-from sync_versions import VERSIONS_DIR, move_versions_to_trash, open_versions_folder
+from scan_progress import ScanControl, SyncControl
+from sync_engine import Action, Outcome, apply_sync, check_disk_space, scan
+from sync_versions import VERSIONS_DIR, move_versions_to_trash
+
+
+class WindowState(str, Enum):
+    IDLE = "idle"
+    SCANNING = "scanning"
+    REVIEWING = "reviewing"
+    SYNCING = "syncing"
+    CLEANING = "cleaning"
+    COMPLETED = "completed"
 
 
 PLAN_FILTERS = (
@@ -61,26 +79,7 @@ THEME_OPTIONS = (
     ("light", "浅色模式", "sun"),
     ("dark", "深色模式", "moon"),
 )
-
-
-def label(text="", role=""):
-    widget = QLabel(text)
-    widget.setTextFormat(Qt.TextFormat.PlainText)
-    if role:
-        widget.setProperty("role", role)
-    return widget
-
-
-def button(text, callback, role="", icon="", color="", icon_size=15):
-    widget = QPushButton(text)
-    widget.setCursor(Qt.CursorShape.PointingHandCursor)
-    if role:
-        widget.setProperty("role", role)
-    if icon:
-        widget.setIcon(interface_icon(icon, icon_size, color or T.INK_SECONDARY))
-        widget.setIconSize(QSize(icon_size, icon_size))
-    widget.clicked.connect(callback)
-    return widget
+_RECOVERY_PREFIXES = (".__oneclicksync-transfer-", ".__oneclicksync-reservation-")
 
 
 def _scan_duration(seconds):
@@ -97,252 +96,24 @@ def _scan_duration(seconds):
     return f"预计剩余 {seconds} 秒"
 
 
-class SingleLineLabel(QLabel):
-    def __init__(self, text="", role="path", elide=Qt.TextElideMode.ElideMiddle):
-        super().__init__()
-        self.full_text = ""
-        self._elide = elide
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setProperty("role", role)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.set_full_text(text)
-
-    def set_full_text(self, text):
-        self.full_text = text.replace("\n", " ").replace("\r", " ")
-        self.setToolTip(text)
-        self.setAccessibleName(text)
-        self._fit()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._fit()
-
-    def _fit(self):
-        self.setText(self.fontMetrics().elidedText(self.full_text, self._elide, max(0, self.width())))
-
-
-class CompactElidedLabel(QLabel):
-    """Single-line label that hugs short text tightly and elides gracefully when capped."""
-
-    def __init__(self, role="heading", max_width=240):
-        super().__init__()
-        self.full_text = ""
-        self._cap = max_width
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setProperty("role", role)
-        self.setMaximumWidth(max_width)
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-
-    def set_full_text(self, text, tooltip=None):
-        self.full_text = text.replace("\n", " ").replace("\r", " ")
-        self.setToolTip(tooltip or text)
-        self.setAccessibleName(text)
-        self.updateGeometry()
-        self._fit()
-
-    def sizeHint(self):
-        base = super().sizeHint()
-        natural = self.fontMetrics().horizontalAdvance(self.full_text) + 2
-        return QSize(min(natural, self._cap), base.height())
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._fit()
-
-    def _fit(self):
-        limit = min(self._cap, max(0, self.width())) if self.width() > 0 else self._cap
-        self.setText(self.fontMetrics().elidedText(self.full_text, Qt.TextElideMode.ElideMiddle, limit))
-
-
-class _HairlineHandle(QSplitterHandle):
-    """Crisp 1px divider seamlessly joining the subtle tree pane and table surface."""
-
-    def __init__(self, orientation, parent):
-        super().__init__(orientation, parent)
-        self._hovered = False
-
-    def enterEvent(self, event):
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            mid = self.width() // 2
-            painter.fillRect(QRect(0, 0, mid, self.height()), QColor(T.BG_SUBTLE))
-            painter.fillRect(QRect(mid + 1, 0, self.width() - mid - 1, self.height()), QColor(T.BG_SURFACE))
-            painter.fillRect(QRect(mid, 0, 1, self.height()), QColor(T.BORDER_STRONG if self._hovered else T.BORDER_SUBTLE))
-
-
-class HairlineSplitter(QSplitter):
-    def createHandle(self):
-        return _HairlineHandle(self.orientation(), self)
-
-
-class FolderCard(QFrame):
-    changed = Signal()
-
-    def __init__(self, side_number, title):
-        super().__init__()
-        self.folder = None
-        self.display_name = title
-        self.title = title
-        self.side_number = side_number
-        self.setAcceptDrops(True)
-        self.setProperty("role", "folderCard")
-        self.setProperty("hovered", False)
-        self.setProperty("dragOver", False)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 11, 14, 11)
-        layout.setSpacing(12)
-
-        self.icon_label = label()
-        self.icon_label.setFixedSize(38, 38)
-        layout.addWidget(self.icon_label)
-
-        stack = QVBoxLayout()
-        stack.setContentsMargins(0, 0, 0, 0)
-        stack.setSpacing(3)
-
-        title_row = QHBoxLayout()
-        title_row.setContentsMargins(0, 0, 0, 0)
-        title_row.setSpacing(6)
-        side_mark = "①" if side_number == 1 else "②"
-        badge = label(side_mark, f"sideBadge{side_number}")
-        badge.setFixedHeight(18)
-        title_row.addWidget(badge, alignment=Qt.AlignmentFlag.AlignVCenter)
-        self.heading = SingleLineLabel("未选择文件夹", "heading", elide=Qt.TextElideMode.ElideRight)
-        title_row.addWidget(self.heading, 1)
-        stack.addLayout(title_row)
-
-        self.path_label = SingleLineLabel("点击选择，或拖入文件夹", "pathEmpty")
-        stack.addWidget(self.path_label)
-        layout.addLayout(stack, 1)
-
-        self.pick_button = button("选择", self._browse, "small")
-        self.pick_button.setAccessibleName(f"选择{title}")
-        self.pick_button.setFixedHeight(30)
-        layout.addWidget(self.pick_button)
-        self.refresh_theme()
-
-    def refresh_theme(self):
-        color, tint = (T.ACCENT, T.ACCENT_SOFT) if self.side_number == 1 else (T.SIDE2, T.SIDE2_SOFT)
-        self.icon_label.setPixmap(interface_icon("folder", 38, color, tint).pixmap(QSize(38, 38), 2.0))
-
-    def set_interactive(self, enabled):
-        self.pick_button.setEnabled(enabled)
-        if not enabled:
-            self._set_card_state("hovered", False)
-            self._set_card_state("dragOver", False)
-        self._sync_cursor()
-
-    def _sync_cursor(self):
-        clickable = self.folder is None and self.pick_button.isEnabled()
-        self.setCursor(Qt.CursorShape.PointingHandCursor if clickable else Qt.CursorShape.ArrowCursor)
-
-    def set_folder(self, folder, display=None):
-        self.folder = Path(folder)
-        shown = display or str(folder)
-        self.display_name = Path(shown).name or shown
-        self.heading.set_full_text(self.display_name)
-        self.path_label.setProperty("role", "path")
-        repolish(self.path_label)
-        self.path_label.set_full_text(shown)
-        self.pick_button.setText("更换")
-        self._sync_cursor()
-        self.changed.emit()
-
-    def clear_folder(self):
-        self.folder = None
-        self.display_name = self.title
-        self.heading.set_full_text("未选择文件夹")
-        self.path_label.setProperty("role", "pathEmpty")
-        repolish(self.path_label)
-        self.path_label.set_full_text("点击选择，或拖入文件夹")
-        self.pick_button.setText("选择")
-        self._sync_cursor()
-
-    def _set_card_state(self, key, value):
-        if bool(self.property(key)) != value:
-            self.setProperty(key, value)
-            repolish(self)
-
-    def enterEvent(self, event):
-        if self.pick_button.isEnabled():
-            self._set_card_state("hovered", True)
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._set_card_state("hovered", False)
-        super().leaveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self.folder is None
-            and self.pick_button.isEnabled()
-            and self.rect().contains(event.position().toPoint())
-        ):
-            self._browse()
-            return
-        super().mouseReleaseEvent(event)
-
-    def _dropped_folder(self, event):
-        urls = event.mimeData().urls()
-        if self.pick_button.isEnabled() and len(urls) == 1 and urls[0].isLocalFile():
-            path = Path(urls[0].toLocalFile())
-            if path.is_dir():
-                return path
-        return None
-
-    def dragEnterEvent(self, event):
-        if self._dropped_folder(event) is not None:
-            self._set_card_state("dragOver", True)
-            event.acceptProposedAction()
-
-    def dragLeaveEvent(self, event):
-        self._set_card_state("dragOver", False)
-        super().dragLeaveEvent(event)
-
-    def dropEvent(self, event):
-        self._set_card_state("dragOver", False)
-        folder = self._dropped_folder(event)
-        if folder is not None:
-            if folder != self.folder:
-                self.set_folder(folder)
-            event.acceptProposedAction()
-
-    def _browse(self):
-        folder = QFileDialog.getExistingDirectory(self, f"选择{self.title}", str(self.folder or Path.home()))
-        if folder and Path(folder) != self.folder:
-            self.set_folder(folder)
-
-
-class SearchField(QLineEdit):
-    def __init__(self):
-        super().__init__(placeholderText="搜索文件名或路径", clearButtonEnabled=True)
-        self.search_icon = interface_icon("search", 14, T.MUTED)
-        self.setTextMargins(22, 0, 0, 0)
-        self.setAccessibleName("搜索文件")
-
-    def sizeHint(self):
-        return QSize(196, 32)
-
-    def refresh_theme(self):
-        self.search_icon = interface_icon("search", 14, T.MUTED)
-        self.update()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        with QPainter(self) as painter:
-            self.search_icon.paint(painter, QRect(10, (self.height() - 14) // 2, 14, 14))
+def _find_first_recovery_path(*roots: Path):
+    for root in roots:
+        if root is None or not root.is_dir():
+            continue
+        pending = [root]
+        while pending:
+            current = pending.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        lower = entry.name.lower()
+                        if lower.startswith(_RECOVERY_PREFIXES):
+                            return Path(entry.path)
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+            except OSError:
+                continue
+    return None
 
 
 class PlanFilter(QSortFilterProxyModel):
@@ -412,6 +183,7 @@ class PlanFilter(QSortFilterProxyModel):
 
 class _UpdateSignals(QObject):
     """Workers retain this sender until completion, even after the dialog closes."""
+
     check_completed = Signal(object, str)
     download_progress = Signal(int, int)
     download_stage = Signal(str)
@@ -442,6 +214,10 @@ class AboutDialog(RoundedDialog):
 
         self._build_content()
         self._apply_state()
+
+    def _host_busy(self) -> bool:
+        host = self.parentWidget()
+        return bool(host is not None and getattr(host, "future", None) is not None)
 
     def _build_content(self):
         hero = QHBoxLayout()
@@ -575,6 +351,7 @@ class AboutDialog(RoundedDialog):
         self.progress_label.hide()
         self.action_row.hide()
         self.primary_action_button.show()
+        self.primary_action_button.setEnabled(True)
         self.secondary_action_button.show()
 
         if self._state == "idle":
@@ -613,6 +390,11 @@ class AboutDialog(RoundedDialog):
             self.action_row.show()
             if self._can_apply_portable_update():
                 self._set_primary_style(f"下载并更新 ({format_size(self._asset.size)})", "primary", "download")
+                if self._host_busy():
+                    self.primary_action_button.setEnabled(False)
+                    self.primary_action_button.setToolTip("请等待当前扫描或同步完成后再应用更新")
+                else:
+                    self.primary_action_button.setToolTip("")
             elif self._asset is not None:
                 self._set_primary_style(f"下载新版本 ({format_size(self._asset.size)})", "primary", "download")
             else:
@@ -643,7 +425,10 @@ class AboutDialog(RoundedDialog):
             self.status_detail.set_full_text("已原子写入免安装程序目录，现有运行环境与配置不受影响。")
             self.check_button.setText("重新检查")
             self.action_row.show()
-            self._set_primary_style("关闭软件以重启", "primary", "check")
+            self._set_primary_style("立即重启生效", "primary", "refresh")
+            if self._host_busy():
+                self.primary_action_button.setEnabled(False)
+                self.primary_action_button.setToolTip("请等待当前扫描或同步完成后再重启")
             self.secondary_action_button.hide()
         elif self._state == "error":
             self._set_badge("操作失败", "danger")
@@ -708,10 +493,16 @@ class AboutDialog(RoundedDialog):
                 self._open_url(QUrl.fromLocalFile(str(self._downloaded_path.parent)).toString())
             return
         if self._state == "applied":
+            if self._host_busy():
+                return
+            launcher = self._portable_launcher
             self.accept()
             host = self.parentWidget()
-            if host is not None:
-                host.close()
+            if host is not None and host.close() and launcher is not None and launcher.is_file():
+                try:
+                    subprocess.Popen([str(launcher)], cwd=str(launcher.parent))
+                except OSError as error:
+                    LOG.warning("自动重启免安装版失败 · %s", error)
             return
         if self._state != "available":
             return
@@ -722,6 +513,8 @@ class AboutDialog(RoundedDialog):
 
     def _start_download(self) -> None:
         if self._busy or self._asset is None:
+            return
+        if self._can_apply_portable_update() and self._host_busy():
             return
         self._busy = True
         self._cancel_event = Event()
@@ -827,7 +620,7 @@ class AboutDialog(RoundedDialog):
 
 
 class SyncWindow(QMainWindow):
-    def __init__(self, *, preview=False, backup_dir=VERSIONS_DIR, theme_mode=None):
+    def __init__(self, *, preview=False, backup_dir=VERSIONS_DIR, theme_mode=None, ignore_patterns=None):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}" + (" · Qt 预览" if preview else ""))
         self.setMinimumSize(820, 540)
@@ -836,18 +629,32 @@ class SyncWindow(QMainWindow):
         self.preview = preview
         self.backup_dir = Path(backup_dir)
         self.theme_mode = theme_mode if theme_mode is not None else load_theme_mode()
+        self.ignore_patterns = (
+            tuple(ignore_patterns)
+            if ignore_patterns is not None
+            else (() if preview else load_ignore_patterns())
+        )
         self._applying_theme = False
+        self.window_state = WindowState.IDLE
         self.plan = None
         self.plan_applied = False
         self.result = None
         self.result_summary = ""
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.future = None
+        self._op_token = 0
         self.scan_control = None
         self.scan_view = None
+        self.sync_control = None
+        self.sync_view = None
         self.close_after_scan = False
+        self.close_after_sync = False
         self.progress_lock = Lock()
         self.progress_text = None
+        self._last_logged_progress = ""
+        self._op_signals = OperationSignals(self)
+        self._op_signals.completed.connect(self._on_worker_completed, Qt.ConnectionType.QueuedConnection)
+        self._op_signals.failed.connect(self._on_worker_failed, Qt.ConnectionType.QueuedConnection)
         self.poll_timer = QTimer(self, interval=80)
         self.poll_timer.timeout.connect(self._poll_operation)
         self.model = DifferenceModel(self)
@@ -1024,9 +831,16 @@ class SyncWindow(QMainWindow):
         toolbar.addWidget(self.issues_button)
         toolbar.addWidget(self.result_issues_button)
 
+        self.ignore_button = button("忽略规则", self._edit_ignore_rules, "", "filter", T.INK_SECONDARY, 14)
+        self.ignore_button.setToolTip("设置扫描时自动忽略的文件或目录通配符")
+        toolbar.addWidget(self.ignore_button)
+
         self.scan_button = button("重新扫描", self._scan, "scan", "refresh", T.ACCENT_TEXT, 14)
         toolbar.addWidget(self.scan_button)
-        for control in (self.align_button, self.issues_button, self.result_issues_button, self.scan_button):
+        for control in (
+            self.align_button, self.issues_button, self.result_issues_button,
+            self.ignore_button, self.scan_button,
+        ):
             control.setFixedHeight(32)
         return bar
 
@@ -1075,11 +889,14 @@ class SyncWindow(QMainWindow):
         self.table = DiffTableView()
         self.table.setModel(self.proxy)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setShowGrid(False)
         self.table.setSortingEnabled(True)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_table_context_menu)
+        self.table.space_toggle_requested.connect(self._toggle_selected_rows)
         self.table.setItemDelegate(DifferenceDelegate(self.table))
         self.table.setItemDelegateForColumn(3, ActionDelegate(self.table))
         self.table.setItemDelegateForColumn(INCLUDE_COLUMN, SyncCheckDelegate(self.table))
@@ -1149,6 +966,16 @@ class SyncWindow(QMainWindow):
         self.scan_pause_button.setFixedSize(120, 34)
         action_box.addWidget(self.scan_pause_button)
 
+        self.recent_button = button("最近目录", self._show_recent_menu, "", "history", T.INK_SECONDARY, 14)
+        self.recent_button.setFixedHeight(38)
+        self.recent_button.setToolTip("一键填入最近同步过的文件夹组合")
+        action_box.addWidget(self.recent_button)
+
+        self.setup_ignore_button = button("忽略规则", self._edit_ignore_rules, "", "filter", T.INK_SECONDARY, 14)
+        self.setup_ignore_button.setFixedHeight(38)
+        self.setup_ignore_button.setToolTip("设置扫描时自动跳过的通配符规则")
+        action_box.addWidget(self.setup_ignore_button)
+
         self.setup_scan_button = button("选择文件夹 ①", self._advance_setup, "primary", "folder", "#FFFFFF", 15)
         self.setup_scan_button.setFixedHeight(38)
         self.setup_scan_button.setMinimumWidth(168)
@@ -1215,7 +1042,7 @@ class SyncWindow(QMainWindow):
         self.detail_heading.setProperty("tone", "info")
         detail_layout.addWidget(self.detail_heading)
 
-        self.detail_text = CompactElidedLabel("heading", max_width=240)
+        self.detail_text = CompactElidedLabel("heading", max_width=280)
         detail_layout.addWidget(self.detail_text)
 
         self.detail_dot = label("·", "quiet")
@@ -1255,11 +1082,17 @@ class SyncWindow(QMainWindow):
         snapshot.addWidget(self.status)
 
         self.progress = QProgressBar(minimum=0, maximum=0, textVisible=False)
-        self.progress.setFixedHeight(4)
-        self.progress.setMaximumWidth(260)
+        self.progress.setFixedHeight(5)
+        self.progress.setMaximumWidth(320)
         self.progress.hide()
         snapshot.addWidget(self.progress)
         layout.addWidget(summary_panel, 1)
+
+        self.stop_sync_button = button("停止同步", self._request_stop_sync, "ghostDanger", "stop", T.ROSE_TEXT, 14)
+        self.stop_sync_button.setFixedHeight(34)
+        self.stop_sync_button.setToolTip("安全停止后续文件的同步（已提交文件不受影响，不会留下损坏临时文件）")
+        self.stop_sync_button.hide()
+        layout.addWidget(self.stop_sync_button)
 
         self.reset_button = button("恢复默认建议", self.model.reset_actions)
         self.reset_button.setToolTip("恢复整份计划的建议方向和默认勾选状态。")
@@ -1325,6 +1158,10 @@ class SyncWindow(QMainWindow):
         self.log_button.setIcon(interface_icon("log", 15, T.INK_SECONDARY))
         self.versions_button.setIcon(interface_icon("archive", 15, T.INK_SECONDARY))
         self.about_button.setIcon(interface_icon("info", 15, T.INK_SECONDARY))
+        self.recent_button.setIcon(interface_icon("history", 14, T.INK_SECONDARY))
+        self.ignore_button.setIcon(interface_icon("filter", 14, T.INK_SECONDARY))
+        self.setup_ignore_button.setIcon(interface_icon("filter", 14, T.INK_SECONDARY))
+        self.stop_sync_button.setIcon(interface_icon("stop", 14, T.ROSE_TEXT))
         self.align_button.setIcon(interface_icon("move", 14, T.VIOLET_TEXT))
         self.issues_button.setIcon(interface_icon("warning", 14, T.AMBER_TEXT))
         self.result_issues_button.setIcon(interface_icon("warning", 14, T.AMBER_TEXT))
@@ -1351,6 +1188,58 @@ class SyncWindow(QMainWindow):
         menu.exec(anchor)
         menu.deleteLater()
 
+    def _show_recent_menu(self):
+        if self.future is not None or self.preview:
+            return
+        pairs = load_recent_pairs()
+        if not pairs:
+            self._message(self, "最近目录", "暂无最近同步过的目录记录。完成一次扫描后将自动记录。")
+            return
+        menu = RoundedMenu(self)
+        for left_str, right_str in pairs:
+            left_p, right_p = Path(left_str), Path(right_str)
+            available = left_p.is_dir() and right_p.is_dir()
+            caption = f"① {left_p.name or left_str}  ↔  ② {right_p.name or right_str}"
+            if not available:
+                caption += "（未连接）"
+            act = menu.addAction(caption)
+            act.setToolTip(f"① {left_str}\n② {right_str}")
+            act.setEnabled(available)
+            act.triggered.connect(
+                lambda _=False, lp=left_p, rp=right_p: self._apply_folder_pair(lp, rp)
+            )
+        menu.addSeparator()
+        clear_act = menu.addAction("清空最近记录")
+        clear_act.triggered.connect(self._clear_recent_pairs)
+        anchor = self.recent_button.mapToGlobal(QPoint(0, self.recent_button.height() + 4))
+        menu.exec(anchor)
+        menu.deleteLater()
+
+    def _apply_folder_pair(self, left: Path, right: Path):
+        with QSignalBlocker(self.left_card), QSignalBlocker(self.right_card):
+            self.left_card.set_folder(left)
+            self.right_card.set_folder(right)
+        self._folders_changed()
+
+    def _clear_recent_pairs(self):
+        clear_recent_pairs()
+        self._refresh_controls()
+
+    def _edit_ignore_rules(self):
+        if self.future is not None:
+            return
+        dialog = IgnoreRulesDialog(self, self.ignore_patterns)
+        if dialog.exec() == IgnoreRulesDialog.DialogCode.Accepted and dialog.result_patterns is not None:
+            changed = dialog.result_patterns != self.ignore_patterns
+            self.ignore_patterns = dialog.result_patterns
+            if not self.preview:
+                save_ignore_patterns(self.ignore_patterns)
+            self._refresh_controls()
+            if changed and self.plan is not None and self._ready() and not self.preview:
+                if self._message(self, "忽略规则已更新", "是否立即按新的忽略规则重新扫描差异？", "重新扫描"):
+                    self._scan()
+        dialog.deleteLater()
+
     def _go_home(self):
         if self.future is not None:
             return
@@ -1365,7 +1254,9 @@ class SyncWindow(QMainWindow):
             self.preview = False
             self.preview_badge.hide()
             self.backup_dir = VERSIONS_DIR
+            self.ignore_patterns = load_ignore_patterns()
             self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+        self.window_state = WindowState.IDLE
         self.plan = None
         self.plan_applied = False
         self.result = None
@@ -1386,6 +1277,108 @@ class SyncWindow(QMainWindow):
             return range(total)
         matches = self.proxy.matches_source_row
         return [row for row in range(total) if matches(row)]
+
+    def _selected_source_rows(self) -> list[int]:
+        sel = self.table.selectionModel()
+        if sel is None:
+            return []
+        return sorted({self.proxy.mapToSource(idx).row() for idx in sel.selectedRows() if idx.isValid()})
+
+    def _toggle_selected_rows(self):
+        if not self.model.editable:
+            return
+        rows = self._selected_source_rows()
+        if not rows:
+            return
+        ready = [r for r in rows if not self.model.needs_decision(r)]
+        if ready:
+            all_checked = all(self.model.is_included(r) for r in ready)
+            self.model.set_rows_included(ready, not all_checked)
+
+    def _show_table_context_menu(self, pos: QPoint):
+        if self.plan is None:
+            return
+        clicked = self.table.indexAt(pos)
+        if clicked.isValid() and not self.table.selectionModel().isRowSelected(clicked.row(), clicked.parent()):
+            self.table.selectRow(clicked.row())
+        rows = self._selected_source_rows()
+        if not rows:
+            return
+
+        menu = RoundedMenu(self)
+        editable = self.model.editable
+        if editable:
+            ready = [r for r in rows if not self.model.needs_decision(r)]
+            if ready:
+                unchecked = any(not self.model.is_included(r) for r in ready)
+                toggle_label = f"勾选所选项目（{len(ready):,} 项）" if unchecked else f"取消勾选所选项目（{len(ready):,} 项）"
+                act = menu.addAction(toggle_label)
+                act.triggered.connect(lambda _=False, targets=ready, inc=unchecked: self.model.set_rows_included(targets, inc))
+
+            conflicts = []
+            relocated = []
+            for r in rows:
+                diff = self.model.difference_at(r)
+                if diff is None:
+                    continue
+                if diff.is_relocated:
+                    relocated.append(r)
+                elif diff.left is not None and diff.right is not None:
+                    conflicts.append(r)
+            if conflicts:
+                if menu.actions():
+                    menu.addSeparator()
+                for act_enum, caption in (
+                    (Action.LEFT_TO_RIGHT, f"采用 ① 版本并勾选（{len(conflicts):,} 项）"),
+                    (Action.RIGHT_TO_LEFT, f"采用 ② 版本并勾选（{len(conflicts):,} 项）"),
+                ):
+                    item_act = menu.addAction(caption)
+                    item_act.triggered.connect(
+                        lambda _=False, a=act_enum, targets=conflicts: self.model.set_rows_action(targets, a)
+                    )
+            if relocated:
+                if menu.actions():
+                    menu.addSeparator()
+                for act_enum, caption in (
+                    (Action.ALIGN_RIGHT, f"按 ① 位置整理 ② 并勾选（{len(relocated):,} 项）"),
+                    (Action.ALIGN_LEFT, f"按 ② 位置整理 ① 并勾选（{len(relocated):,} 项）"),
+                ):
+                    item_act = menu.addAction(caption)
+                    item_act.triggered.connect(
+                        lambda _=False, a=act_enum, targets=relocated: self.model.set_rows_action(targets, a)
+                    )
+
+        if len(rows) == 1:
+            diff = self.model.difference_at(rows[0])
+            if diff is not None:
+                if menu.actions():
+                    menu.addSeparator()
+                left_path = self.plan.left_root / diff.relative_path if diff.left is not None else None
+                right_rel = diff.right_relative_path if diff.is_relocated else diff.relative_path
+                right_path = self.plan.right_root / right_rel if diff.right is not None else None
+                reveal_verb = "在访达中定位" if sys.platform == "darwin" else "在文件夹中定位"
+                for side_name, path_obj in (("①", left_path), ("②", right_path)):
+                    if path_obj is not None and path_obj.exists():
+                        rev = menu.addAction(f"{reveal_verb} {side_name} 文件")
+                        rev.triggered.connect(lambda _=False, p=path_obj: self._reveal_path(p))
+                        opn = menu.addAction(f"打开 {side_name} 文件")
+                        opn.triggered.connect(
+                            lambda _=False, p=path_obj: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+                        )
+                copy_act = menu.addAction("复制相对路径")
+                copy_act.triggered.connect(
+                    lambda _=False, text=diff.relative_path: QApplication.clipboard().setText(text)
+                )
+
+        if menu.actions():
+            menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def _reveal_path(self, path: Path):
+        try:
+            reveal_in_file_manager(path)
+        except Exception as error:
+            self._message(self, "无法定位文件", str(error))
 
     def _visible_selection_counts(self, rows=None):
         if rows is None and not self.proxy.is_filtered:
@@ -1521,6 +1514,7 @@ class SyncWindow(QMainWindow):
         if names[0] == names[1]:
             names = [Path(card.path_label.full_text).parent.name or card.display_name for card in cards]
         self.model.folder_headers = tuple(f"{side} {name}" for side, name in zip(("①", "②"), names))
+        self.window_state = WindowState.IDLE
         self.plan = None
         self.plan_applied = False
         self.result = None
@@ -1551,7 +1545,9 @@ class SyncWindow(QMainWindow):
             return
         left = self.left_card.folder
         right = self.right_card.folder
-        LOG.info("扫描目录 · 文件夹 ① %s · 文件夹 ② %s", left, right)
+        patterns = self.ignore_patterns
+        LOG.info("扫描目录 · 文件夹 ① %s · 文件夹 ② %s · 忽略规则 %s 条", left, right, len(patterns))
+        self.window_state = WindowState.SCANNING
         self.plan = None
         self.plan_applied = False
         self.result = None
@@ -1561,20 +1557,26 @@ class SyncWindow(QMainWindow):
         self.scan_view = None
 
         def compare():
-            plan = scan(left, right, backup_dir=self.backup_dir, control=control)
+            plan = scan(left, right, backup_dir=self.backup_dir, control=control, ignore_patterns=patterns)
             LOG.info(
-                "扫描完成 · %s 项差异 · %s 项相同 · %s 个文件未校验 · %s 条提示",
-                len(plan.differences), plan.identical_count, plan.unverified_files, len(plan.issues),
+                "扫描完成 · %s 项差异 · %s 项相同 · %s 项按规则忽略 · %s 个文件未校验 · %s 条提示",
+                len(plan.differences), plan.identical_count, plan.ignored_files,
+                plan.unverified_files, len(plan.issues),
             )
             if plan.issues:
                 LOG.warning("扫描提示 · %s", "\n扫描提示 · ".join(plan.issues))
             return plan
 
-        self._start_operation("扫描", "正在清点文件…", compare, self._show_plan, self._scan_failed)
+        self._start_operation("扫描", "正在清点文件…", compare, self._show_plan_from_scan, self._scan_failed)
+
+    def _show_plan_from_scan(self, plan):
+        if not self.preview and self.left_card.folder and self.right_card.folder:
+            save_recent_pair(str(self.left_card.folder), str(self.right_card.folder))
+        self._show_plan(plan)
 
     def _toggle_scan_pause(self):
         control = self.scan_control
-        if control is None or self.future.done():
+        if control is None or self.future is None or self.future.done():
             return
         if control.snapshot().pause_state == "running":
             control.pause()
@@ -1585,7 +1587,7 @@ class SyncWindow(QMainWindow):
         self._show_scan_progress()
 
     def _show_scan_progress(self):
-        if self.close_after_scan:
+        if self.close_after_scan or self.scan_control is None:
             return
         progress = self.scan_control.snapshot()
         if progress == self.scan_view:
@@ -1617,18 +1619,44 @@ class SyncWindow(QMainWindow):
         self.scan_pause_button.setIcon(self.scan_icons["play" if paused else "pause"])
         self.last_operation_progress = f"{title} · {details}" + (f" · {progress.path}" if progress.path else "")
 
+    def _show_sync_progress(self):
+        if self.sync_control is None:
+            return
+        snap = self.sync_control.snapshot()
+        if snap == self.sync_view:
+            return
+        self.sync_view = snap
+        percent = int(snap.fraction * 100)
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(int(snap.fraction * 1000))
+        parts = [f"{percent}%", f"{snap.done_files:,}/{snap.total_files:,} 项"]
+        if snap.bytes_per_second is not None:
+            parts.append(f"{format_size(int(snap.bytes_per_second))}/s")
+        if snap.stopping:
+            parts.append("正在安全停止…")
+        elif snap.remaining_seconds is not None and snap.remaining_seconds > 0:
+            parts.append(_scan_duration(snap.remaining_seconds))
+        if snap.path:
+            parts.append(snap.path)
+        text = "  ·  ".join(parts)
+        self._set_status(text)
+        self.last_operation_progress = text
+
     def _show_plan(self, plan, select_filename=None):
+        self.window_state = WindowState.REVIEWING
         self.plan = plan
         self.plan_applied = False
         self.result = None
         self.folder_tree.set_differences(plan.differences)
         self._reset_filters(PLAN_FILTERS)
-        self._set_status("请核对计划。" if plan.differences else "扫描完成。")
+        ignored_note = f"（已按规则忽略 {plan.ignored_files:,} 项）" if plan.ignored_files else ""
+        self._set_status(f"请核对计划。{ignored_note}" if plan.differences else f"扫描完成。{ignored_note}")
         self.model.set_plan(plan)
         self._select_first(select_filename)
         self._refresh_controls()
 
     def _scan_failed(self, error):
+        self.window_state = WindowState.IDLE
         self._set_status("请检查两处文件夹后重试。")
         self._report("扫描失败", (str(error),))
 
@@ -1674,6 +1702,16 @@ class SyncWindow(QMainWindow):
         self.detail.setVisible(bool(rows))
         if not rows:
             return
+        if len(rows) > 1:
+            self.detail_heading.setText(f"已选 {len(rows):,} 项")
+            if self.detail_heading.property("tone") != "info":
+                self.detail_heading.setProperty("tone", "info")
+                repolish(self.detail_heading)
+            self.detail_text.set_full_text("批量操作")
+            self.detail_reason.set_full_text("可按空格键切换勾选，或右键批量设置同步方向。")
+            self.detail_reason.setToolTip("")
+            return
+
         source = self.proxy.mapToSource(rows[0])
         entry = self.model.difference_at(source.row())
         if entry is None:
@@ -1730,9 +1768,17 @@ class SyncWindow(QMainWindow):
         if self.detail_heading.property("tone") != tone:
             self.detail_heading.setProperty("tone", tone)
             repolish(self.detail_heading)
-        self.detail_text.set_full_text(Path(entry.relative_path).name, tooltip=entry.relative_path)
+        left_name = Path(entry.relative_path).name
+        if entry.is_relocated and entry.right_relative_path:
+            right_name = Path(entry.right_relative_path).name
+            shown_name = f"① {left_name} ↔ ② {right_name}" if left_name != right_name else left_name
+            tooltip = f"① {entry.relative_path}\n② {entry.right_relative_path}"
+        else:
+            shown_name = left_name
+            tooltip = entry.relative_path
+        self.detail_text.set_full_text(shown_name, tooltip=tooltip)
         self.detail_reason.set_full_text(reason)
-        self.detail_reason.setToolTip(f"{entry.relative_path}\n{reason}")
+        self.detail_reason.setToolTip(f"{tooltip}\n{reason}")
 
     def _actions_changed(self):
         checks = self.model.folder_check_counts() if self.plan and not self.plan_applied else None
@@ -1786,6 +1832,7 @@ class SyncWindow(QMainWindow):
     def _refresh_controls(self):
         busy = self.future is not None
         scanning = self.scan_control is not None and busy
+        syncing = self.sync_control is not None and busy
         has_plan = self.plan is not None
         has_differences = has_plan and bool(self.plan.differences)
         editable = bool(has_differences and not busy and not self.plan_applied)
@@ -1815,8 +1862,12 @@ class SyncWindow(QMainWindow):
         self.versions_button.setEnabled(not busy)
         self.table.setColumnHidden(INCLUDE_COLUMN, self.plan_applied)
 
+        ignore_caption = f"忽略规则 ({len(self.ignore_patterns)})" if self.ignore_patterns else "忽略规则"
+        self.ignore_button.setText(ignore_caption)
+        self.setup_ignore_button.setText(ignore_caption)
+
         self._refresh_toolbar(busy, has_plan, has_differences, editable)
-        self._refresh_footer(busy, has_plan, has_differences, editable, visible_rows)
+        self._refresh_footer(busy, syncing, has_plan, has_differences, editable, visible_rows)
         self._refresh_empty_state(busy, scanning, has_plan, has_differences, visible_rows)
         self._show_details()
 
@@ -1833,7 +1884,7 @@ class SyncWindow(QMainWindow):
             self._show_folder_summary()
 
         if self.result is not None:
-            self.plan_title.setText("同步结果")
+            self.plan_title.setText("同步已停止" if self.result.stopped else "同步结果")
         else:
             self.plan_title.setText("部分扫描结果" if has_plan and self.plan.issues else "同步计划")
 
@@ -1843,6 +1894,8 @@ class SyncWindow(QMainWindow):
         _, total_relocated = self.model.relocated_counts()
         self.align_button.setVisible(editable and bool(total_relocated))
         self.align_button.setEnabled(editable and bool(total_relocated))
+        self.ignore_button.setVisible(has_plan and not self.preview)
+        self.ignore_button.setEnabled(not busy and not self.preview)
         self.scan_button.setVisible(has_plan)
         self.scan_button.setEnabled(self._ready() and not busy)
 
@@ -1856,15 +1909,27 @@ class SyncWindow(QMainWindow):
             control.setVisible(bool(total))
             control.setEnabled(not busy)
 
-    def _refresh_footer(self, busy, has_plan, has_differences, editable, visible_rows):
-        self.footer.setVisible(has_differences or (has_plan and busy))
-        show_actions = has_differences and not self.plan_applied
-        scoped = has_differences and (
+    def _hidden_checked_count(self, visible_rows: int) -> int:
+        if not self.plan or not self.plan.differences:
+            return 0
+        scoped = (
             visible_rows != len(self.plan.differences)
             or self.proxy.category != "all"
             or bool(self.proxy.query)
             or bool(self.folder_tree.scope)
         )
+        if not scoped:
+            return 0
+        to_right, to_left, _, _, moves = self.model.counts()
+        count = to_right + to_left + moves
+        if not count:
+            return 0
+        visible_checked, _, _ = self._visible_selection_counts()
+        return max(0, count - visible_checked)
+
+    def _refresh_footer(self, busy, syncing, has_plan, has_differences, editable, visible_rows):
+        self.footer.setVisible(has_differences or (has_plan and busy))
+        show_actions = has_differences and not self.plan_applied
         to_right, to_left, overwrites, unresolved, moves = self.model.counts()
         copies = to_right + to_left
         count = copies + moves
@@ -1877,7 +1942,6 @@ class SyncWindow(QMainWindow):
         else:
             visible_checked, visible_ready, visible_pending = self._visible_selection_counts()
 
-        # Update table header checkbox to reflect currently visible rows (including all-pending views).
         header_pending = False
         header_tooltip = "勾选或取消勾选当前列表中的可同步文件"
         if not editable or (not visible_ready and not visible_pending):
@@ -1902,10 +1966,12 @@ class SyncWindow(QMainWindow):
             header_state, header_enabled, pending=header_pending, tooltip=header_tooltip,
         )
 
-        self.sync_button.setVisible(show_actions)
-        self.reset_button.setVisible(show_actions)
-        self.clear_selection_button.setVisible(show_actions)
-        self.footer_divider.setVisible(show_actions)
+        self.stop_sync_button.setVisible(syncing)
+        self.stop_sync_button.setEnabled(syncing and not self.sync_control.stop_requested)
+        self.sync_button.setVisible(show_actions and not syncing)
+        self.reset_button.setVisible(show_actions and not syncing)
+        self.clear_selection_button.setVisible(show_actions and not syncing)
+        self.footer_divider.setVisible(show_actions and not syncing)
         self.progress.setVisible(busy)
 
         if self.plan_applied:
@@ -1913,7 +1979,7 @@ class SyncWindow(QMainWindow):
             self.pending_jump_button.hide()
         else:
             self.sync_summary.setText(f"整份计划 · {count:,} 项待同步")
-            self.pending_jump_button.setVisible(bool(unresolved))
+            self.pending_jump_button.setVisible(bool(unresolved) and not syncing)
             if unresolved:
                 self.pending_jump_button.setText(f"{unresolved:,} 项待确认")
                 self.pending_jump_button.setEnabled(not busy)
@@ -1922,7 +1988,7 @@ class SyncWindow(QMainWindow):
         self.reset_button.setEnabled(editable)
         self.clear_selection_button.setEnabled(editable and bool(count))
 
-        hidden_checked = count - visible_checked if (scoped and count) else 0
+        hidden_checked = self._hidden_checked_count(visible_rows)
         if editable:
             parts = [f"新增 {copies - overwrites:,} 项", f"覆盖并备份 {overwrites:,} 项"]
             if moves:
@@ -1935,14 +2001,17 @@ class SyncWindow(QMainWindow):
 
     def _refresh_empty_state(self, busy, scanning, has_plan, has_differences, visible_rows):
         missing = next((card for card in (self.left_card, self.right_card) if card.folder is None), None)
-        self.setup_scan_button.setVisible(not has_plan and not busy)
+        show_setup = not has_plan and not busy
+        self.setup_scan_button.setVisible(show_setup)
+        self.recent_button.setVisible(show_setup and not self.preview and bool(load_recent_pairs()))
+        self.setup_ignore_button.setVisible(show_setup and not self.preview)
         self.setup_scan_button.setText(f"选择{missing.title}" if missing else "开始扫描差异")
         self.setup_scan_button.setIcon(self._setup_icons["folder" if missing else "scan"])
         setup_role = "primarySide2" if missing is self.right_card else "primary"
         if self.setup_scan_button.property("role") != setup_role:
             self.setup_scan_button.setProperty("role", setup_role)
             repolish(self.setup_scan_button)
-        self.trust_strip.setVisible(not has_plan and not busy)
+        self.trust_strip.setVisible(show_setup)
 
         self.setup_progress.setVisible(not has_plan and busy)
         self.scan_metrics.setVisible(scanning)
@@ -1976,54 +2045,103 @@ class SyncWindow(QMainWindow):
         else:
             self.empty_title.setText("准备就绪，开始扫描" if self._ready() else "选择要比较的两个文件夹")
 
-    def _sync(self):
-        if not self.sync_button.isEnabled():
+    def _confirm_before_sync(self, to_right: int, to_left: int, overwrites: int, moves: int, hidden_checked: int) -> bool:
+        if overwrites == 0 and hidden_checked == 0:
+            return True
+        lines = []
+        if to_right:
+            lines.append(f"• ① → ② 复制：{to_right:,} 项")
+        if to_left:
+            lines.append(f"• ② → ① 复制：{to_left:,} 项")
+        if moves:
+            lines.append(f"• 原地整理位置：{moves:,} 项")
+        if overwrites:
+            lines.append(f"• 覆盖已有目标：{overwrites:,} 项（覆盖前自动备份旧版本）")
+        if hidden_checked:
+            lines.append(f"• 注意：包含当前筛选/目录视图外的 {hidden_checked:,} 项已勾选文件")
+        return self._message(self, "确认执行同步计划", "\n".join(lines), "开始同步")
+
+    def _sync(self, _checked: bool = False, *, confirm: bool = True):
+        if not self.sync_button.isEnabled() or self.future is not None:
             return
         plan = self.plan
         actions = self.model.actions()
         to_right, to_left, overwrites, unresolved, moves = self.model.counts()
+        hidden_checked = self._hidden_checked_count(self.proxy.rowCount())
+
+        space_issues = check_disk_space(plan, actions, self.backup_dir)
+        if space_issues:
+            self._report("磁盘剩余空间不足", space_issues)
+            return
+
+        if confirm and not self._confirm_before_sync(to_right, to_left, overwrites, moves, hidden_checked):
+            return
+
         LOG.info(
             "同步计划 · ① → ② %s · ② → ① %s · 覆盖前备份 %s · 整理位置 %s · 跳过 %s（待确认 %s）",
             to_right, to_left, overwrites, moves, len(actions) - to_right - to_left - moves, unresolved,
         )
+        self.window_state = WindowState.SYNCING
+        control = SyncControl()
+        self.sync_control = control
+        self.sync_view = None
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
         self._start_operation(
             "同步",
             "正在执行已确认的同步计划…",
-            lambda: apply_sync(plan, actions, self.backup_dir, progress=self._record_progress),
+            lambda: apply_sync(plan, actions, self.backup_dir, progress=self._record_progress, control=control),
             self._sync_finished,
             self._sync_failed,
         )
 
+    def _request_stop_sync(self):
+        if self.sync_control is None or self.future is None or self.future.done():
+            return
+        self.sync_control.stop()
+        self.stop_sync_button.setEnabled(False)
+        self._set_status("正在安全停止同步，当前文件处理完成后将结束…")
+        LOG.info("请求安全停止同步")
+
     def _sync_finished(self, result):
-        outcome = "完成，有待处理项目" if result.errors else "完成"
+        if result.stopped:
+            outcome = "已手动停止"
+        elif result.errors:
+            outcome = "完成，有待处理项目"
+        else:
+            outcome = "完成"
         LOG.info(
             "同步%s · 已复制 %s 项 · 已整理位置 %s 项 · 已保留 %s 份旧版 · %s 条问题",
             outcome, result.copied, result.moved, result.backed_up, len(result.errors),
         )
         for error in result.errors:
             LOG.error("同步问题 · %s", error)
+        self.window_state = WindowState.COMPLETED
         self.plan_applied = True
         self.result = result
         skipped = sum(item.outcome == Outcome.SKIPPED for item in result.files)
         failed = sum(item.outcome == Outcome.FAILED for item in result.files)
+        prefix = "已停止  ·  " if result.stopped else ""
         if result.moved:
             self.result_summary = (
-                f"{result.copied:,} 项已复制  ·  {result.moved:,} 项已整理  ·  "
+                f"{prefix}{result.copied:,} 项已复制  ·  {result.moved:,} 项已整理  ·  "
                 f"{skipped:,} 项已跳过  ·  {failed:,} 项失败"
             )
         else:
-            self.result_summary = f"{result.copied:,} 项已同步  ·  {skipped:,} 项已跳过  ·  {failed:,} 项失败"
+            self.result_summary = f"{prefix}{result.copied:,} 项已同步  ·  {skipped:,} 项已跳过  ·  {failed:,} 项失败"
         self.folder_tree.setCurrentItem(self.folder_tree.items_by_key[""])
         self._reset_filters(RESULT_FILTERS)
         self.model.set_results(result.files)
         if any(item.outcome == Outcome.FAILED or item.notes for item in result.files):
             self.filter_buttons["review"].click()
+        stopped_hint = " 其余未执行项目已安全跳过。" if result.stopped else ""
         self._set_status(
-            f"已保留 {result.backed_up:,} 份文件备份。"
+            f"已保留 {result.backed_up:,} 份文件备份。{stopped_hint}"
             + (f" 有 {len(result.errors):,} 条同步提示，可点击「同步提示」查看。" if result.errors else "")
         )
 
     def _sync_failed(self, error):
+        self.window_state = WindowState.COMPLETED
         self.plan_applied = True
         self.folder_tree.set_check_counts(None)
         self._set_status("同步中断，请检查两侧文件夹并重新扫描。")
@@ -2032,21 +2150,20 @@ class SyncWindow(QMainWindow):
     def _show_issues(self):
         if self.plan and self.plan.issues:
             summary = (f"{self.plan.unverified_files:,} 个文件未校验",) if self.plan.unverified_files else ()
-            self._report("扫描提示", (*summary, *self.plan.issues))
+            recovery_path = _find_first_recovery_path(self.plan.left_root, self.plan.right_root)
+            extra = (
+                ("定位恢复文件", lambda p=recovery_path: self._reveal_path(p))
+                if recovery_path is not None
+                else None
+            )
+            self._report("扫描提示", (*summary, *self.plan.issues), extra_action=extra)
 
     def _show_sync_issues(self):
         if self.result and self.result.errors:
             self._report("同步提示", self.result.errors)
 
-    def _report(self, title, lines):
-        dialog = RoundedDialog(self, title)
-        dialog.resize(620, 340)
-        dialog.body.addWidget(QPlainTextEdit("\n\n".join(lines), readOnly=True), 1)
-        close_btn = button("关闭", dialog.accept)
-        close_btn.setFixedHeight(34)
-        dialog.body.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
-        dialog.exec()
-        dialog.deleteLater()
+    def _report(self, title, lines, *, extra_action=None):
+        show_report_dialog(self, title, lines, extra_action=extra_action)
 
     def _show_about(self):
         dialog = AboutDialog(self)
@@ -2054,73 +2171,22 @@ class SyncWindow(QMainWindow):
         dialog.deleteLater()
 
     def _show_versions(self):
-        dialog = RoundedDialog(self, "文件备份")
-        dialog.setFixedWidth(480)
-        hint = label("打开批次中的「清单.jsonl」可查看原目录和已备份文件，再将所需文件复制回原位置。旧批次按 left（①）和 right（②）查找。", "muted")
-        hint.setWordWrap(True)
-        dialog.body.addWidget(hint)
-        shown_path = "示例文件的备份保存在临时文件夹中。" if self.preview else str(self.backup_dir)
-        path_box = QLineEdit(shown_path, readOnly=True)
-        path_box.setFixedHeight(34)
-        dialog.body.addWidget(path_box)
-
-        controls = QHBoxLayout()
-        controls.setContentsMargins(0, 4, 0, 0)
-        controls.setSpacing(8)
-        open_button = button("打开备份文件夹", self._open_versions, "", "folder_open", T.INK_SECONDARY, 15)
-        clean_button = button("清理备份…", lambda: self._confirm_cleanup(dialog), "ghostDanger")
-        open_button.setEnabled(not self.preview)
-        clean_button.setEnabled(not self.preview)
-        close_btn = button("关闭", dialog.accept)
-        for ctrl in (open_button, clean_button, close_btn):
-            ctrl.setFixedHeight(34)
-        controls.addWidget(open_button)
-        controls.addWidget(clean_button)
-        controls.addStretch(1)
-        controls.addWidget(close_btn)
-        dialog.body.addLayout(controls)
+        dialog = VersionsDialog(
+            self,
+            backup_dir=self.backup_dir,
+            preview=self.preview,
+            on_request_cleanup=self._confirm_cleanup,
+        )
         dialog.exec()
         dialog.deleteLater()
 
-    def _open_versions(self):
-        try:
-            open_versions_folder(self.backup_dir)
-        except Exception as error:
-            self._report("无法打开备份文件夹", (str(error),))
-
     def _open_log(self):
-        if not LOG_FILE.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_FILE))):
-            self._message(self, "运行日志", f"无法打开日志文件。位置为 {LOG_FILE}")
+        dialog = LogDialog(self, log_file=LOG_FILE, log_dir=LOG_DIR)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _message(self, parent, title, message, confirm=None, destructive=False):
-        popup = RoundedDialog(parent, title)
-        popup.setFixedWidth(440)
-        body = label(message, "muted")
-        body.setWordWrap(True)
-        popup.body.addWidget(body)
-        actions = QHBoxLayout()
-        actions.setContentsMargins(0, 6, 0, 0)
-        actions.setSpacing(8)
-        actions.addStretch(1)
-        default = button("取消", popup.reject) if confirm else button("关闭", popup.accept)
-        default.setFixedHeight(34)
-        actions.addWidget(default)
-        if confirm:
-            accept = button(confirm, popup.accept, "danger" if destructive else "primary")
-            accept.setFixedHeight(34)
-            accept.setAutoDefault(False)
-            button_width = max(88, default.sizeHint().width(), accept.sizeHint().width())
-            default.setFixedWidth(button_width)
-            accept.setFixedWidth(button_width)
-            actions.addWidget(accept)
-        else:
-            default.setMinimumWidth(84)
-        default.setDefault(True)
-        default.setFocus()
-        popup.body.addLayout(actions)
-        result = popup.exec()
-        popup.deleteLater()
-        return result == QDialog.DialogCode.Accepted
+        return show_message_dialog(parent, title, message, confirm=confirm, destructive=destructive)
 
     def _confirm_cleanup(self, dialog):
         if self._message(
@@ -2132,15 +2198,19 @@ class SyncWindow(QMainWindow):
         ):
             dialog.accept()
             backup_dir = self.backup_dir
+            hwnd = int(self.winId()) if os.name == "nt" else 0
+            self.window_state = WindowState.CLEANING
+            self.progress.setRange(0, 0)
             self._start_operation(
                 "清理备份",
                 "正在移动备份…",
-                lambda: move_versions_to_trash(backup_dir),
+                (lambda: move_versions_to_trash(backup_dir, owner_hwnd=hwnd)) if hwnd else (lambda: move_versions_to_trash(backup_dir)),
                 self._cleanup_finished,
                 self._cleanup_failed,
             )
 
     def _cleanup_finished(self, count):
+        self.window_state = WindowState.COMPLETED if self.plan_applied else (WindowState.REVIEWING if self.plan else WindowState.IDLE)
         message = f"已将 {count:,} 批备份移到系统废纸篓或回收站。" if count else "当前没有已完成的可清理备份批次。"
         LOG.info("清理备份完成 · %s", message)
         if self.plan is None:
@@ -2153,6 +2223,7 @@ class SyncWindow(QMainWindow):
         self._message(self, "备份清理完成", message)
 
     def _cleanup_failed(self, error):
+        self.window_state = WindowState.COMPLETED if self.plan_applied else (WindowState.REVIEWING if self.plan else WindowState.IDLE)
         self._set_status("备份清理未完成。")
         self._report("备份清理未完成", (str(error),))
 
@@ -2170,16 +2241,34 @@ class SyncWindow(QMainWindow):
         self._set_status(message)
         self.operation = operation
         self.operation_started = monotonic()
-        self.next_progress_log = self.operation_started + 2
+        self.next_progress_log = self.operation_started + 5
         self.last_operation_progress = message
+        self._last_logged_progress = ""
+        self._op_token += 1
+        token = self._op_token
+        signals = self._op_signals
         LOG.info("%s开始", operation)
-        self.future = self.executor.submit(work)
+
+        def runner():
+            try:
+                res = work()
+            except BaseException as exc:
+                signals.failed.emit((exc, token))
+                raise
+            else:
+                signals.completed.emit(res, token)
+                return res
+
+        self.future = self.executor.submit(runner)
         self.operation_finished = finished
         self.operation_failed = failed
         self._refresh_controls()
         self.poll_timer.start()
 
     def _poll_operation(self):
+        if self.future is None:
+            self.poll_timer.stop()
+            return
         with self.progress_lock:
             message, self.progress_text = self.progress_text, None
         if message:
@@ -2187,45 +2276,65 @@ class SyncWindow(QMainWindow):
             self.last_operation_progress = message
         if self.scan_control is not None:
             self._show_scan_progress()
-        if not self.future.done():
-            now = monotonic()
-            if (
-                not self.close_after_scan
-                and now >= self.next_progress_log
-                and (self.scan_view is None or self.scan_view.pause_state == "running")
-            ):
-                LOG.info(
-                    "%s进行中 · 已用时 %.0f 秒 · %s",
-                    self.operation, now - self.operation_started, self.last_operation_progress,
-                )
-                self.next_progress_log = now + 2
-            return
+        elif self.sync_control is not None:
+            self._show_sync_progress()
+
+        now = monotonic()
+        if (
+            not self.future.done()
+            and not self.close_after_scan
+            and not self.close_after_sync
+            and now >= self.next_progress_log
+            and self.last_operation_progress != self._last_logged_progress
+            and (self.scan_view is None or self.scan_view.pause_state == "running")
+        ):
+            LOG.info(
+                "%s进行中 · 已用时 %.0f 秒 · %s",
+                self.operation, now - self.operation_started, self.last_operation_progress,
+            )
+            self._last_logged_progress = self.last_operation_progress
+            self.next_progress_log = now + 5
+
+    def _finalize_active_operation(self):
         self.poll_timer.stop()
-        future, self.future = self.future, None
+        self.future = None
         scan_control = self.scan_control
         self.scan_control = self.scan_view = None
-        if self.close_after_scan:
+        self.sync_control = self.sync_view = None
+        return scan_control
+
+    def _on_worker_completed(self, result, token):
+        if token != self._op_token or self.future is None:
+            return
+        scan_control = self._finalize_active_operation()
+        if self.close_after_scan or self.close_after_sync:
             self.close()
             return
-        try:
-            result = future.result()
-        except Exception as error:
-            LOG.error("%s失败 · %s", self.operation, error, exc_info=True)
-            self.operation_failed(error)
-        else:
-            metrics = scan_control.metrics() if scan_control is not None else None
-            if metrics is not None:
+        metrics = scan_control.metrics() if scan_control is not None else None
+        if metrics is not None:
+            LOG.info(
+                "扫描耗时 · 清点 %.2f 秒 · 校验 %.2f 秒 · 整理 %.2f 秒 · %s 个文件 · 已读取 %s 字节",
+                metrics.listing_seconds, metrics.hashing_seconds, metrics.comparing_seconds,
+                f"{metrics.files:,}", f"{metrics.bytes_read:,}",
+            )
+            if os.name == "nt":
                 LOG.info(
-                    "扫描耗时 · 清点 %.2f 秒 · 校验 %.2f 秒 · 整理 %.2f 秒 · %s 个文件 · 已读取 %s 字节",
-                    metrics.listing_seconds, metrics.hashing_seconds, metrics.comparing_seconds,
-                    f"{metrics.files:,}", f"{metrics.bytes_read:,}",
+                    "Windows 文件打开 · 直接打开 %s · 兼容方式 %s",
+                    f"{metrics.windows_direct:,}", f"{metrics.windows_fallback:,}",
                 )
-                if os.name == "nt":
-                    LOG.info(
-                        "Windows 文件打开 · 直接打开 %s · 兼容方式 %s",
-                        f"{metrics.windows_direct:,}", f"{metrics.windows_fallback:,}",
-                    )
-            self.operation_finished(result)
+        self.operation_finished(result)
+        self._refresh_controls()
+
+    def _on_worker_failed(self, payload):
+        error, token = payload
+        if token != self._op_token or self.future is None:
+            return
+        self._finalize_active_operation()
+        if self.close_after_scan or self.close_after_sync:
+            self.close()
+            return
+        LOG.error("%s失败 · %s", self.operation, error, exc_info=True)
+        self.operation_failed(error)
         self._refresh_controls()
 
     def closeEvent(self, event):
@@ -2237,6 +2346,15 @@ class SyncWindow(QMainWindow):
                 self.empty_title.setText("正在停止扫描")
                 self._set_status("当前读取结束后将关闭窗口。")
                 LOG.info("停止扫描 · 正在关闭窗口")
+            elif self.sync_control is not None:
+                if not self.close_after_sync and self._message(
+                    self,
+                    "正在执行同步",
+                    "当前正在同步文件。是否在安全完成当前文件后停止同步并关闭窗口？",
+                    "安全停止并关闭",
+                ):
+                    self.close_after_sync = True
+                    self._request_stop_sync()
             else:
                 self._set_status("请等待当前操作完成后关闭窗口。")
             event.ignore()
