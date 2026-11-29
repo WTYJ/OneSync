@@ -542,7 +542,11 @@ class SyncVersionsTests(unittest.TestCase):
                     return False
 
             session_attr = "_mac_trash_session" if os.name != "nt" else "_windows_trash_session"
-            with mock.patch.object(sync_versions, session_attr, return_value=DummySession()):
+            platform_target = "darwin" if os.name != "nt" else sync_versions.sys.platform
+            with (
+                mock.patch.object(sync_versions.sys, "platform", platform_target),
+                mock.patch.object(sync_versions, session_attr, return_value=DummySession()),
+            ):
                 count = sync_versions.move_versions_to_trash(root)
 
             self.assertEqual(count, 1)

@@ -623,13 +623,23 @@ class SyncEngineTests(unittest.TestCase):
         source = self.write_file(self.left, "copy.txt", b"contents")
         record = self.right / (sync_engine._RESERVATION_PREFIX + "legacy")
         staged = sync_engine._TEMP_PREFIX + "missing.tmp"
-        record.write_text(f"{source.name}\n{staged}", encoding="utf-8")
+        for newline in (b"\n", b"\r\n"):
+            with self.subTest(newline=newline):
+                record.write_bytes(source.name.encode("utf-8") + newline + staged.encode("utf-8"))
 
-        plan = scan(self.left, self.right)
+                plan = scan(self.left, self.right)
 
-        self.assertFalse(plan.differences)
-        self.assertTrue(any("当前没有可用的临时副本" in issue for issue in plan.issues))
-        self.assertTrue(all(staged not in issue for issue in plan.issues))
+                self.assertFalse(plan.differences)
+                self.assertTrue(any("当前没有可用的临时副本" in issue for issue in plan.issues))
+                self.assertTrue(all(staged not in issue for issue in plan.issues))
+
+        record.unlink()
+        journal = self.right / (sync_engine._TRANSFER_PREFIX + sync_engine._journal_key(source.name))
+        journal.mkdir()
+        (journal / sync_engine._RECORD).write_bytes(b"copy.txt\r\nmove\t../copy.txt\r\n")
+        plan_crlf = scan(self.left, self.right)
+        self.assertFalse(plan_crlf.differences)
+        self.assertTrue(any("关联位置（相对于本目录）：../copy.txt" in issue for issue in plan_crlf.issues))
 
     def test_rejects_identical_and_nested_sync_roots(self):
         nested = self.left / "nested"
@@ -1159,10 +1169,18 @@ class SyncEngineTests(unittest.TestCase):
             if path_obj == self.workspace.parent:
                 raise PermissionError("traverse-only parent")
 
+        windows_set_time = sync_engine._set_windows_file_time
+
+        def set_time(fd, stamp):
+            if os.name == "nt":
+                windows_set_time(fd, stamp)
+            else:
+                os.utime(fd, ns=(stamp, stamp))
+
         with (mock.patch.object(sync_engine, "os", windows_os),
               mock.patch.object(Path, "lstat", new=fake_lstat),
               mock.patch.object(sync_engine, "_pin_windows_directory", side_effect=fake_pin),
-              mock.patch.object(sync_engine, "_set_windows_file_time", side_effect=lambda fd, ns: os.utime(fd, ns=(ns, ns))),
+              mock.patch.object(sync_engine, "_set_windows_file_time", side_effect=set_time),
               mock.patch.object(sync_engine, "_open_windows_scan_file", side_effect=fake_open_scan)):
             plan = scan(self.left, self.right)
             self.assertEqual([d.relative_path for d in plan.differences], ["onedrive/report.txt"])
@@ -1238,8 +1256,9 @@ class SyncEngineTests(unittest.TestCase):
 
         self.assertEqual((result.copied, result.moved, result.errors), (1, 1, ()))
         self.assertEqual(target.read_bytes(), b"N" * 4096)
-        # Relocated atomic move reads reference once and moving file once (2 total, down from 6).
-        self.assertEqual(reads_by_name.get("item.bin"), 2)
+        # Relocated atomic move reads reference once and moving file once on macOS/Windows (3 on hardlink fallback).
+        expected_move_reads = 2 if (os.name == "nt" or sys.platform == "darwin") else 3
+        self.assertEqual(reads_by_name.get("item.bin"), expected_move_reads)
         # Overwrite reads `previous` only once in publish (not re-read in finish or twice before publish).
         self.assertEqual(reads_by_name.get("previous"), 1)
 

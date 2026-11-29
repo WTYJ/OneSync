@@ -595,6 +595,9 @@ def _reservations(folder: Path, names: list, tree: _TreeIndex, prefix: str, labe
             if len(contents) > 256 * 1024:
                 raise ValueError("恢复记录过长")
             target_data, separator, staged_data = contents.partition(b"\n")
+            if separator:
+                target_data = target_data.removesuffix(b"\r")
+                staged_data = staged_data.removesuffix(b"\n").removesuffix(b"\r")
             target = os.fsdecode(target_data)
             if not target or target in (".", "..") or _path_problem(target):
                 raise ValueError("无法识别恢复记录")
@@ -609,7 +612,7 @@ def _reservations(folder: Path, names: list, tree: _TreeIndex, prefix: str, labe
                     raise ValueError("无法识别恢复记录")
                 candidates = ((staged, folder / staged),)
             else:
-                if separator:
+                if separator and staged_data:
                     marker, tab, peer = staged_data.partition(b"\t")
                     if marker != b"move" or not tab or not peer or any(ch < 32 for ch in peer):
                         raise ValueError("无法识别位置整理记录")
