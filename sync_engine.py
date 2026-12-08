@@ -172,11 +172,14 @@ def _identity(info: os.stat_result) -> _Identity:
 
 
 def _signature(info: os.stat_result) -> _Signature:
-    # On newer Windows Python versions, lstat's legacy ctime is creation time,
-    # while fstat can report the real change time. Use the common field across both.
-    time_ns = info.st_ctime_ns
-    if os.name == "nt":
-        time_ns = getattr(info, "st_birthtime_ns", time_ns)
+    # Prefer immutable creation time (`st_birthtime*`) over `st_ctime_ns` when available:
+    # - Windows lstat vs fstat can disagree on ctime;
+    # - macOS Finder/LaunchServices writes `com.apple.lastuseddate#PS` xattrs on read-only opens,
+    #   bumping `st_ctime_ns` even when file bytes, size, inode, and mtime are untouched.
+    time_ns = getattr(info, "st_birthtime_ns", None)
+    if time_ns is None:
+        birth_sec = getattr(info, "st_birthtime", None)
+        time_ns = int(birth_sec * 1_000_000_000) if birth_sec is not None else info.st_ctime_ns
     return (*_identity(info), info.st_size, info.st_mtime_ns, time_ns)
 
 

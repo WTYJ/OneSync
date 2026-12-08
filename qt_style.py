@@ -815,10 +815,6 @@ QLabel[role="sideBadge1"], QLabel[role="sideBadge2"] {{
 }}
 QLabel[role="sideBadge1"] {{ color: {T.ACCENT_TEXT}; background: {T.ACCENT_SOFT}; }}
 QLabel[role="sideBadge2"] {{ color: {T.SIDE2_TEXT}; background: {T.SIDE2_SOFT}; }}
-QLabel[role="trustChip"] {{
-    color: {T.MUTED}; background: {T.BG_SUBTLE}; border: 1px solid {T.BORDER_SUBTLE};
-    border-radius: 11px; padding: 4px 11px; font-size: 11px; font-weight: 500;
-}}
 QLabel[role="detailBadge"] {{ border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 700; }}
 QLabel[role="detailBadge"][tone="info"] {{ background: {T.ACCENT_SOFT}; color: {T.ACCENT_TEXT}; }}
 QLabel[role="detailBadge"][tone="success"] {{ background: {T.EMERALD_SOFT}; color: {T.EMERALD_TEXT}; }}
@@ -865,6 +861,12 @@ QPushButton[role="ghostDanger"] {{
 }}
 QPushButton[role="ghostDanger"]:hover {{ background: {T.ROSE_SOFT}; border-color: {T.ROSE_BORDER}; color: {T.ROSE_TEXT}; }}
 QPushButton[role="ghostDanger"]:disabled {{ color: {T.SUBTLE_TEXT}; background: transparent; border-color: transparent; }}
+
+QPushButton[role="stopDanger"] {{
+    background: {T.ROSE_SOFT}; color: {T.ROSE_TEXT}; border: 1px solid {T.ROSE_BORDER}; padding: 0 14px; font-weight: 600;
+}}
+QPushButton[role="stopDanger"]:hover {{ background: {T.ROSE_SOFT}; border-color: {T.ROSE}; color: {T.ROSE_TEXT}; }}
+QPushButton[role="stopDanger"]:disabled {{ background: {T.BG_SUBTLE}; border-color: {T.BORDER_SUBTLE}; color: {T.SUBTLE_TEXT}; }}
 
 QPushButton[role="small"] {{
     background: {T.BG_SUBTLE}; color: {T.INK_SECONDARY}; border: 1px solid {T.BORDER_SUBTLE};

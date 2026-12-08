@@ -209,6 +209,82 @@ class SyncQtTests(unittest.TestCase):
         self.assertEqual(window.proxy.rowCount(), 4)  # full audit table restored after sync
         self.assertIn("已设为本次忽略", window.model.index(skip_row, 3).data(Qt.ItemDataRole.ToolTipRole))
 
+    def test_continue_remaining_supports_batched_sync_without_rescan(self):
+        import sync_qt
+
+        left, right, backup = self.base / "left_b", self.base / "right_b", self.base / "backups_b"
+        left.mkdir()
+        right.mkdir()
+        (left / "a.txt").write_bytes(b"aaa")
+        (left / "b.txt").write_bytes(b"bbb")
+        (left / "c.txt").write_bytes(b"ccc")
+        (left / "conflict.txt").write_bytes(b"left-v")
+        (right / "conflict.txt").write_bytes(b"right-v")
+        same_ts = 1_700_000_000
+        os.utime(left / "conflict.txt", (same_ts, same_ts))
+        os.utime(right / "conflict.txt", (same_ts, same_ts))
+
+        plan = scan(left, right, backup_dir=backup)
+        window = sync_qt.SyncWindow(backup_dir=backup)
+        self.addCleanup(window.close)
+        window.show()
+        window._show_plan(plan)
+        QApplication.processEvents()
+
+        # Batch 1: keep `a.txt` checked, uncheck `b.txt`, session-ignore `c.txt`, leave `conflict.txt` pending.
+        row_of = lambda name: next(
+            r for r in range(window.model.rowCount()) if window.model.difference_at(r).relative_path == name
+        )
+        window.model.set_included(row_of("b.txt"), False)
+        window.model.set_rows_ignored([row_of("c.txt")], True)
+        QApplication.processEvents()
+
+        res1 = apply_sync(window.plan, window.model.actions(), backup)
+        window._sync_finished(res1)
+        window._refresh_controls()
+        QApplication.processEvents()
+        self.assertTrue((right / "a.txt").is_file())
+        self.assertFalse((right / "b.txt").exists())
+        self.assertFalse((right / "c.txt").exists())
+        self.assertTrue(window.continue_remaining_button.isVisible())
+        self.assertEqual(window.continue_remaining_button.text(), "继续处理剩余 (3)")
+
+        # Click "继续处理剩余 (3)" -> `a.txt` dropped, states of `b.txt`/`c.txt`/`conflict.txt` preserved.
+        window.continue_remaining_button.click()
+        QApplication.processEvents()
+        self.assertFalse(window.plan_applied)
+        self.assertFalse(window.continue_remaining_button.isVisible())
+        self.assertEqual(len(window.plan.differences), 3)
+        self.assertEqual(window.plan.identical_count, 1)
+        self.assertFalse(window.model.is_included(row_of("b.txt")))
+        self.assertTrue(window.model.is_ignored(row_of("c.txt")))
+        self.assertTrue(window.model.needs_decision(row_of("conflict.txt")))
+
+        # Batch 2: check `b.txt` and resolve `conflict.txt` -> sync without rescanning!
+        window.model.set_included(row_of("b.txt"), True)
+        window.model.set_action(row_of("conflict.txt"), Action.LEFT_TO_RIGHT)
+        res2 = apply_sync(window.plan, window.model.actions(), backup)
+        window._sync_finished(res2)
+        window._refresh_controls()
+        QApplication.processEvents()
+        self.assertTrue((right / "b.txt").is_file())
+        self.assertEqual((right / "conflict.txt").read_bytes(), b"left-v")
+        self.assertEqual(window.continue_remaining_button.text(), "继续处理剩余 (1)")
+
+        # Click "继续处理剩余 (1)" -> only session-ignored `c.txt` remains, auto-opens "ignored" tab!
+        window.continue_remaining_button.click()
+        QApplication.processEvents()
+        self.assertEqual(window.proxy.category, "ignored")
+        self.assertEqual(window.proxy.rowCount(), 1)
+        window.restore_ignored_button.click()
+        QApplication.processEvents()
+        res3 = apply_sync(window.plan, window.model.actions(), backup)
+        window._sync_finished(res3)
+        window._refresh_controls()
+        QApplication.processEvents()
+        self.assertTrue((right / "c.txt").is_file())
+        self.assertFalse(window.continue_remaining_button.isVisible())
+
     def test_preview_filters_scoped_selection_and_sync_results(self):
         import sync_qt
 

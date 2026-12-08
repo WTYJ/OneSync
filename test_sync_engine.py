@@ -233,7 +233,8 @@ class SyncEngineTests(unittest.TestCase):
             return SimpleNamespace(
                 st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino ^ (1 << 64),
                 st_size=info.st_size, st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns,
-                st_birthtime_ns=getattr(info, "st_birthtime_ns", info.st_ctime_ns),
+                st_birthtime_ns=getattr(info, "st_birthtime_ns", None),
+                st_birthtime=getattr(info, "st_birthtime", None),
                 st_file_attributes=getattr(info, "st_file_attributes", 0),
             )
 
@@ -1323,6 +1324,21 @@ class SyncEngineTests(unittest.TestCase):
 
         with mock.patch("sync_engine.shutil.disk_usage", return_value=SimpleNamespace(total=10**9, used=0, free=10**9)):
             self.assertEqual(check_disk_space(plan, actions, self.backup), ())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS birthtime/xattr ctime behavior")
+    def test_macos_metadata_ctime_bump_does_not_fail_sync(self):
+        source = self.write_file(self.left, "notes.docx", b"original-doc-bytes", BASE_TIME_NS)
+        plan = scan(self.left, self.right)
+        before_ctime = source.lstat().st_ctime_ns
+        # Simulate macOS LaunchServices/Finder writing an xattr on read-only open (bumps st_ctime_ns only).
+        sleep(0.01)
+        os.chmod(source, 0o600)
+        os.chmod(source, 0o644)
+        self.assertGreater(source.lstat().st_ctime_ns, before_ctime)
+
+        result = apply_sync(plan, {plan.differences[0].key: Action.LEFT_TO_RIGHT}, self.backup)
+        self.assertEqual((result.copied, result.errors), (1, ()))
+        self.assertEqual((self.right / "notes.docx").read_bytes(), b"original-doc-bytes")
 
 
 if __name__ == "__main__":

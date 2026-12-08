@@ -446,7 +446,7 @@ class VersionsDialog(RoundedDialog):
         self.restore_button = button("还原选中备份", self._restore_selected, "primary", "restore", "#FFFFFF", 14)
         self.reveal_button = button("定位备份文件", self._reveal_selected, "", "folder_open", T.INK_SECONDARY, 14)
         self.open_button = button("打开备份文件夹", self._open_folder, "", "folder_open", T.INK_SECONDARY, 14)
-        self.clean_button = button("清理备份…", lambda: on_request_cleanup(self), "ghostDanger")
+        self.clean_button = button("清理备份…", lambda: on_request_cleanup(self), "stopDanger")
         close_btn = button("关闭", self.accept)
         for ctrl in (self.restore_button, self.reveal_button, self.open_button, self.clean_button, close_btn):
             ctrl.setFixedHeight(34)

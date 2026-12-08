@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from enum import Enum
 import os
@@ -984,7 +985,7 @@ class SyncWindow(QMainWindow):
         self.scan_pause_button.setFixedSize(120, 34)
         action_box.addWidget(self.scan_pause_button)
 
-        self.recent_button = button("最近目录", self._show_recent_menu, "", "history", T.INK_SECONDARY, 14)
+        self.recent_button = button("最近同步", self._show_recent_menu, "", "history", T.INK_SECONDARY, 14)
         self.recent_button.setFixedHeight(38)
         self.recent_button.setToolTip("一键填入最近同步过的文件夹组合")
         action_box.addWidget(self.recent_button)
@@ -999,15 +1000,6 @@ class SyncWindow(QMainWindow):
         self.setup_scan_button.setMinimumWidth(168)
         action_box.addWidget(self.setup_scan_button)
         content.addLayout(action_box)
-
-        self.trust_strip = QWidget()
-        trust_layout = QHBoxLayout(self.trust_strip)
-        trust_layout.setContentsMargins(0, 14, 0, 0)
-        trust_layout.setSpacing(8)
-        trust_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        for caption in ("双向对比与补齐", "不传播删除", "覆盖前自动备份"):
-            trust_layout.addWidget(label(caption, "trustChip"))
-        content.addWidget(self.trust_strip, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         layout.addLayout(content)
         layout.addStretch(1)
@@ -1125,8 +1117,8 @@ class SyncWindow(QMainWindow):
         snapshot.addWidget(self.progress)
         layout.addWidget(summary_panel, 1)
 
-        self.stop_sync_button = button("停止同步", self._request_stop_sync, "ghostDanger", "stop", T.ROSE_TEXT, 14)
-        self.stop_sync_button.setFixedHeight(34)
+        self.stop_sync_button = button("停止同步", self._request_stop_sync, "stopDanger", "stop", T.ROSE_TEXT, 14)
+        self.stop_sync_button.setFixedHeight(36)
         self.stop_sync_button.setToolTip("安全停止后续文件的同步（已提交文件不受影响，不会留下损坏临时文件）")
         self.stop_sync_button.hide()
         layout.addWidget(self.stop_sync_button)
@@ -1148,6 +1140,14 @@ class SyncWindow(QMainWindow):
         self.sync_button.setFixedHeight(38)
         self.sync_button.setMinimumWidth(156)
         layout.addWidget(self.sync_button)
+
+        self.continue_remaining_button = button("继续处理剩余", self._continue_remaining, "primary", "play", "#FFFFFF", 14)
+        self.continue_remaining_button.setFixedHeight(38)
+        self.continue_remaining_button.setToolTip(
+            "移出本批已成功同步的文件，直接对未执行的剩余项继续编辑和分批同步（无需重新扫描；执行前仍会逐文件校验完整性）"
+        )
+        self.continue_remaining_button.hide()
+        layout.addWidget(self.continue_remaining_button)
         return footer
 
     def set_theme_mode(self, mode: str, *, persist: bool = True) -> None:
@@ -1232,7 +1232,7 @@ class SyncWindow(QMainWindow):
             return
         pairs = load_recent_pairs()
         if not pairs:
-            self._message(self, "最近目录", "暂无最近同步过的目录记录。完成一次扫描后将自动记录。")
+            self._message(self, "最近同步", "暂无最近同步过的目录记录。完成一次扫描后将自动记录。")
             return
         menu = RoundedMenu(self)
         for left_str, right_str in pairs:
@@ -2364,6 +2364,12 @@ class SyncWindow(QMainWindow):
         self.reset_button.setVisible(show_actions and not syncing)
         self.clear_selection_button.setVisible(show_actions and not syncing)
         self.footer_divider.setVisible(show_actions and not syncing)
+        remaining_count, _ = self._remaining_result_counts()
+        show_continue = bool(self.plan_applied and not busy and remaining_count > 0)
+        self.continue_remaining_button.setVisible(show_continue)
+        self.continue_remaining_button.setEnabled(show_continue)
+        if show_continue:
+            self.continue_remaining_button.setText(f"继续处理剩余 ({remaining_count:,})")
         self.progress.setVisible(busy)
 
         if self.plan_applied:
@@ -2403,7 +2409,6 @@ class SyncWindow(QMainWindow):
         if self.setup_scan_button.property("role") != setup_role:
             self.setup_scan_button.setProperty("role", setup_role)
             repolish(self.setup_scan_button)
-        self.trust_strip.setVisible(show_setup)
 
         self.setup_progress.setVisible(not has_plan and busy)
         self.scan_metrics.setVisible(scanning)
@@ -2543,10 +2548,60 @@ class SyncWindow(QMainWindow):
         if any(item.outcome == Outcome.FAILED or item.notes for item in result.files):
             self.filter_buttons["review"].click()
         stopped_hint = " 其余未执行项目已安全跳过。" if result.stopped else ""
+        remaining_count, _ = self._remaining_result_counts()
+        continue_hint = f" 仍有 {remaining_count:,} 项未同步，可点击右下角「继续处理剩余」分批执行。" if remaining_count else ""
         self._set_status(
-            f"已保留 {result.backed_up:,} 份文件备份。{stopped_hint}"
+            f"已保留 {result.backed_up:,} 份文件备份。{stopped_hint}{continue_hint}"
             + (f" 有 {len(result.errors):,} 条同步提示，可点击「同步提示」查看。" if result.errors else "")
         )
+
+    def _remaining_result_counts(self) -> tuple[int, int]:
+        if not self.plan_applied or self.result is None or self.plan is None:
+            return 0, 0
+        completed = {
+            item.key for item in self.result.files if item.outcome in (Outcome.COPIED, Outcome.MOVED)
+        }
+        failed = sum(item.outcome == Outcome.FAILED for item in self.result.files)
+        remaining = sum(diff.key not in completed for diff in self.plan.differences)
+        return remaining, failed
+
+    def _continue_remaining(self):
+        if not self.plan_applied or self.result is None or self.plan is None or self.future is not None:
+            return
+        completed_keys = {
+            item.key for item in self.result.files if item.outcome in (Outcome.COPIED, Outcome.MOVED)
+        }
+        failed_keys = {
+            item.key for item in self.result.files if item.outcome == Outcome.FAILED
+        }
+        remaining_diffs = tuple(diff for diff in self.plan.differences if diff.key not in completed_keys)
+        if not remaining_diffs:
+            return
+        completed_count = len(self.plan.differences) - len(remaining_diffs)
+        self.plan = replace(
+            self.plan,
+            differences=remaining_diffs,
+            identical_count=self.plan.identical_count + completed_count,
+        )
+        self.window_state = WindowState.REVIEWING
+        self.plan_applied = False
+        self.result = None
+        self.result_summary = ""
+        self.model.keep_remaining(completed_keys, failed_keys)
+        self._reset_filters(PLAN_FILTERS)
+        if self.model.ignored_count() == len(remaining_diffs) and self.model.ignored_count() > 0:
+            self.filter_buttons["ignored"].setChecked(True)
+            self.proxy.category = "ignored"
+        self._sync_folder_tree_differences()
+        checked = self.filter_group.checkedButton()
+        category = checked.property("category") if checked is not None else "all"
+        self.proxy.filter_by(category, "", self.folder_tree.scope)
+        self._select_first()
+        LOG.info(
+            "继续处理剩余差异 · 已移出 %s 项已完成 · 剩余 %s 项（其中上次失败 %s 项）",
+            completed_count, len(remaining_diffs), len(failed_keys),
+        )
+        self._refresh_controls()
 
     def _sync_failed(self, error):
         self.window_state = WindowState.COMPLETED

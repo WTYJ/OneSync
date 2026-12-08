@@ -188,6 +188,46 @@ class DifferenceModel(QAbstractTableModel):
         if self._differences:
             self._emit_changes(0, len(self._differences) - 1)
 
+    def keep_remaining(self, completed_keys, failed_keys=()):
+        """Drop completed items and return remaining items to editable review state."""
+        completed = set(completed_keys)
+        failed = set(failed_keys)
+        self.beginResetModel()
+        new_diffs = []
+        new_rows = []
+        new_actions = []
+        new_included = []
+        new_ignored = []
+        new_pre_ignore = []
+        for diff, display, action, included, ignored, pre_inc in zip(
+            self._differences, self._rows, self._actions,
+            self._included, self._ignored, self._pre_ignore_included,
+        ):
+            if diff.key in completed:
+                continue
+            new_diffs.append(diff)
+            new_rows.append(display)
+            new_actions.append(action)
+            if diff.key in failed:
+                new_included.append(False)
+                new_ignored.append(False)
+                new_pre_ignore.append(False)
+            else:
+                new_included.append(included)
+                new_ignored.append(ignored)
+                new_pre_ignore.append(pre_inc)
+        self._differences = tuple(new_diffs)
+        self._rows = tuple(new_rows)
+        self._actions = new_actions
+        self._included = new_included
+        self._ignored = new_ignored
+        self._pre_ignore_included = new_pre_ignore
+        self._results.clear()
+        self.endResetModel()
+        self.headerDataChanged.emit(Qt.Orientation.Horizontal, 1, IGNORE_COLUMN)
+        self.ignored_changed.emit()
+        self.actions_changed.emit()
+
     def file_result(self, row):
         return self._results.get(self._differences[row].key)
 
