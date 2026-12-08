@@ -37,9 +37,10 @@ from qt_dialogs import (
     button, label, show_message_dialog, show_report_dialog,
 )
 from qt_diff import (
-    ActionDelegate, DifferenceDelegate, DifferenceModel, DiffTableView, INCLUDE_COLUMN, SORT_ROLE, SyncCheckDelegate,
+    ActionDelegate, DifferenceDelegate, DifferenceModel, DiffTableView,
+    IGNORE_COLUMN, INCLUDE_COLUMN, IgnoreActionDelegate, SORT_ROLE, SyncCheckDelegate,
 )
-from qt_folders import FolderTree, in_folder
+from qt_folders import FolderTree, in_folder, summarize_folders
 from qt_style import (
     ButtonFocusFilter, FilterTab, RoundedDialog, RoundedMenu, T,
     app_icon_pixmap, apply_theme, clear_recent_pairs, interface_icon,
@@ -48,7 +49,7 @@ from qt_style import (
 )
 from scan_progress import ScanControl, SyncControl
 from sync_engine import Action, Outcome, apply_sync, check_disk_space, scan
-from sync_versions import VERSIONS_DIR, move_versions_to_trash, restore_backup_entry
+from sync_versions import VERSIONS_DIR, move_versions_to_trash, open_local_folder, restore_backup_entry
 
 
 class WindowState(str, Enum):
@@ -68,6 +69,7 @@ PLAN_FILTERS = (
     ("仅在 ②", "right", "SIDE2"),
     ("版本不同", "both", "#6366F1"),
     ("位置不同", "relocated", "VIOLET"),
+    ("本次忽略", "ignored", "SUBTLE_TEXT"),
 )
 RESULT_FILTERS = (
     ("全部结果", "all", ""),
@@ -129,7 +131,9 @@ class PlanFilter(QSortFilterProxyModel):
 
     @property
     def is_filtered(self) -> bool:
-        return self.category != "all" or bool(self.query) or bool(self.folder_prefix)
+        model = self.sourceModel()
+        has_ignored = bool(model is not None and model.ignored_count())
+        return self.category != "all" or bool(self.query) or bool(self.folder_prefix) or has_ignored
 
     def filter_by(self, category, query, folder):
         # Qt 6.9 provides beginFilterChange, but endFilterChange was added in 6.10.
@@ -157,6 +161,21 @@ class PlanFilter(QSortFilterProxyModel):
                 matched = self.query in entry.right_relative_path.casefold()
             if not matched:
                 return False
+        if self.category in ("copied", "skipped", "review"):
+            result = model.file_result(source_row)
+            if result is None:
+                return False
+            if self.category == "review":
+                return result.outcome == Outcome.FAILED or bool(result.notes)
+            if self.category == "copied":
+                return result.outcome in (Outcome.COPIED, Outcome.MOVED)
+            return result.outcome.value == self.category
+        if model.file_result(source_row) is None:
+            ignored = model.is_ignored(source_row)
+            if self.category == "ignored":
+                return ignored
+            if ignored:
+                return False
         if self.category == "left":
             return entry.right is None
         if self.category == "right":
@@ -167,15 +186,6 @@ class PlanFilter(QSortFilterProxyModel):
             return entry.is_relocated
         if self.category == "pending":
             return model.needs_decision(source_row)
-        if self.category in ("copied", "skipped", "review"):
-            result = model.file_result(source_row)
-            if result is None:
-                return False
-            if self.category == "review":
-                return result.outcome == Outcome.FAILED or bool(result.notes)
-            if self.category == "copied":
-                return result.outcome in (Outcome.COPIED, Outcome.MOVED)
-            return result.outcome.value == self.category
         return True
 
     def filterAcceptsRow(self, source_row, source_parent):
@@ -664,6 +674,7 @@ class SyncWindow(QMainWindow):
         self._build_window()
         self._reset_filters(PLAN_FILTERS)
         self.model.actions_changed.connect(self._actions_changed)
+        self.model.ignored_changed.connect(self._ignored_changed)
         app = QApplication.instance()
         if app is not None and hasattr(app.styleHints(), "colorSchemeChanged"):
             app.styleHints().colorSchemeChanged.connect(self._on_system_theme_changed)
@@ -767,6 +778,8 @@ class SyncWindow(QMainWindow):
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(5)
         self.folder_tree = FolderTree()
+        self.folder_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.folder_tree.customContextMenuRequested.connect(self._show_folder_context_menu)
         self.folder_tree.currentItemChanged.connect(self._change_filter)
         self.folder_tree.directory_toggled.connect(self.model.set_folder_included)
         self.pages = QStackedWidget()
@@ -898,19 +911,23 @@ class SyncWindow(QMainWindow):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_table_context_menu)
         self.table.space_toggle_requested.connect(self._toggle_selected_rows)
+        self.table.quick_ignore_requested.connect(self._quick_toggle_row_ignore)
         self.table.setItemDelegate(DifferenceDelegate(self.table))
         self.table.setItemDelegateForColumn(3, ActionDelegate(self.table))
         self.table.setItemDelegateForColumn(INCLUDE_COLUMN, SyncCheckDelegate(self.table))
+        self.table.setItemDelegateForColumn(IGNORE_COLUMN, IgnoreActionDelegate(self.table))
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(56)
         header = self.table.horizontalHeader()
         header.setFixedHeight(34)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((1, 152), (2, 152), (3, 168)):
+        for column, width in ((1, 146), (2, 146), (3, 152)):
             header.resizeSection(column, width)
         header.setSectionResizeMode(INCLUDE_COLUMN, QHeaderView.ResizeMode.Fixed)
         header.resizeSection(INCLUDE_COLUMN, 52)
+        header.setSectionResizeMode(IGNORE_COLUMN, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(IGNORE_COLUMN, 56)
         header.moveSection(header.visualIndex(INCLUDE_COLUMN), 0)
         header.toggle_visible_requested.connect(self._toggle_visible_selection)
         self.table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
@@ -1035,15 +1052,16 @@ class SyncWindow(QMainWindow):
     def _detail_bar(self):
         self.detail = QFrame()
         self.detail.setProperty("role", "detailBar")
+        self.detail.setProperty("multiSelect", False)
         detail_layout = QHBoxLayout(self.detail)
-        detail_layout.setContentsMargins(14, 9, 14, 9)
-        detail_layout.setSpacing(10)
+        detail_layout.setContentsMargins(14, 7, 14, 7)
+        detail_layout.setSpacing(8)
 
         self.detail_heading = label("覆盖并备份", "detailBadge")
         self.detail_heading.setProperty("tone", "info")
         detail_layout.addWidget(self.detail_heading)
 
-        self.detail_text = CompactElidedLabel("heading", max_width=280)
+        self.detail_text = CompactElidedLabel("heading", max_width=240)
         detail_layout.addWidget(self.detail_text)
 
         self.detail_dot = label("·", "quiet")
@@ -1051,6 +1069,24 @@ class SyncWindow(QMainWindow):
 
         self.detail_reason = SingleLineLabel("", "quiet", elide=Qt.TextElideMode.ElideRight)
         detail_layout.addWidget(self.detail_reason, 1)
+
+        self.ctx_toggle_check_button = button("取消勾选", self._toggle_selected_rows, "ctxBtn")
+        self.ctx_toggle_check_button.setToolTip("切换当前选中行的左侧同步勾选状态（快捷键：空格）")
+        self.ctx_use_left_button = button("采用 ①", lambda: self._apply_selected_side("left"), "ctxSide1")
+        self.ctx_use_right_button = button("采用 ②", lambda: self._apply_selected_side("right"), "ctxSide2")
+        self.session_ignore_button = button("本次忽略", self._toggle_session_ignore_selected, "ctxBtn", "eye_off", T.INK_SECONDARY, 13)
+        self.session_ignore_button.setToolTip(
+            "将当前选中行从本次列表隐藏并在同步时跳过（不修改永久忽略规则，可在「本次忽略」标签页随时恢复）"
+        )
+        self.restore_ignored_button = button("全部恢复", self._restore_all_session_ignored, "ctxSide1", "restore", T.ACCENT_TEXT, 13)
+        self.restore_ignored_button.setToolTip("将所有本次忽略的项目恢复到主差异列表")
+        for ctrl in (
+            self.ctx_toggle_check_button, self.ctx_use_left_button, self.ctx_use_right_button,
+            self.session_ignore_button, self.restore_ignored_button,
+        ):
+            ctrl.setFixedHeight(26)
+            ctrl.hide()
+            detail_layout.addWidget(ctrl)
 
         self.detail.hide()
         return self.detail
@@ -1162,6 +1198,8 @@ class SyncWindow(QMainWindow):
         self.recent_button.setIcon(interface_icon("history", 14, T.INK_SECONDARY))
         self.ignore_button.setIcon(interface_icon("filter", 14, T.INK_SECONDARY))
         self.setup_ignore_button.setIcon(interface_icon("filter", 14, T.INK_SECONDARY))
+        self.restore_ignored_button.setIcon(interface_icon("restore", 13, T.ACCENT_TEXT))
+        self._sync_session_ignore_buttons()
         self.stop_sync_button.setIcon(interface_icon("stop", 14, T.ROSE_TEXT))
         self.align_button.setIcon(interface_icon("move", 14, T.VIOLET_TEXT))
         self.issues_button.setIcon(interface_icon("warning", 14, T.AMBER_TEXT))
@@ -1291,10 +1329,368 @@ class SyncWindow(QMainWindow):
         rows = self._selected_source_rows()
         if not rows:
             return
-        ready = [r for r in rows if not self.model.needs_decision(r)]
+        ready = [r for r in rows if not self.model.is_ignored(r) and not self.model.needs_decision(r)]
         if ready:
             all_checked = all(self.model.is_included(r) for r in ready)
             self.model.set_rows_included(ready, not all_checked)
+
+    def _quick_toggle_row_ignore(self, proxy_index):
+        if not self.model.editable or not proxy_index.isValid():
+            return
+        source = self.proxy.mapToSource(proxy_index)
+        if source.isValid():
+            row = source.row()
+            self.model.set_rows_ignored([row], not self.model.is_ignored(row))
+
+    def _apply_selected_side(self, side: str):
+        if not self.model.editable:
+            return
+        rows = [r for r in self._selected_source_rows() if not self.model.is_ignored(r)]
+        conflicts = []
+        relocated = []
+        for r in rows:
+            diff = self.model.difference_at(r)
+            if diff is None:
+                continue
+            if diff.is_relocated:
+                relocated.append(r)
+            elif diff.left is not None and diff.right is not None:
+                conflicts.append(r)
+        if conflicts:
+            self.model.set_rows_action(
+                conflicts, Action.LEFT_TO_RIGHT if side == "left" else Action.RIGHT_TO_LEFT
+            )
+        if relocated:
+            self.model.set_rows_action(
+                relocated, Action.ALIGN_RIGHT if side == "left" else Action.ALIGN_LEFT
+            )
+
+    def _toggle_session_ignore_selected(self):
+        if not self.model.editable:
+            return
+        rows = self._selected_source_rows()
+        if not rows:
+            return
+        if self.proxy.category == "ignored":
+            self.model.set_rows_ignored(rows, False)
+        else:
+            self.model.set_rows_ignored(rows, True)
+
+    def _restore_all_session_ignored(self):
+        if not self.model.editable:
+            return
+        self.model.restore_all_ignored()
+
+    def _sync_folder_tree_differences(self):
+        if self.plan is None:
+            return
+        if self.result is not None:
+            diffs = self.plan.differences
+            checks = None
+        elif self.proxy.category == "ignored":
+            diffs = self.model.ignored_differences()
+            checks = None
+        else:
+            diffs = self.model.active_differences()
+            checks = self.model.folder_check_counts() if not self.plan_applied else None
+        self.folder_tree.set_differences(diffs)
+        self.folder_tree.set_check_counts(checks)
+
+    def _ignored_changed(self):
+        if self.plan is None:
+            return
+        if self.proxy.category == "ignored" and self.model.ignored_count() == 0:
+            self.filter_buttons["all"].setChecked(True)
+            self.proxy.category = "all"
+        self._sync_folder_tree_differences()
+        checked = self.filter_group.checkedButton()
+        category = checked.property("category") if checked is not None else "all"
+        self.proxy.filter_by(category, self.search.text(), self.folder_tree.scope)
+        self._select_first()
+
+    def _sync_session_ignore_buttons(self):
+        editable = self.model.editable and bool(self.plan and self.plan.differences) and self.future is None
+        in_ignored = self.proxy.category == "ignored"
+        selected = self._selected_source_rows()
+        count = len(selected)
+        ignored_total = self.model.ignored_count()
+
+        if not editable:
+            for ctrl in (
+                self.ctx_toggle_check_button, self.ctx_use_left_button, self.ctx_use_right_button,
+                self.session_ignore_button, self.restore_ignored_button,
+            ):
+                ctrl.hide()
+            return
+
+        active_rows = [r for r in selected if not self.model.is_ignored(r)]
+        ready_rows = [r for r in active_rows if not self.model.needs_decision(r)]
+        conflicts = []
+        relocated = []
+        for r in active_rows:
+            diff = self.model.difference_at(r)
+            if diff is None:
+                continue
+            if diff.is_relocated:
+                relocated.append(r)
+            elif diff.left is not None and diff.right is not None:
+                conflicts.append(r)
+
+        show_check = not in_ignored and bool(ready_rows)
+        self.ctx_toggle_check_button.setVisible(show_check)
+        if show_check:
+            any_unchecked = any(not self.model.is_included(r) for r in ready_rows)
+            if len(ready_rows) > 1:
+                self.ctx_toggle_check_button.setText("全部勾选" if any_unchecked else "取消勾选")
+            else:
+                self.ctx_toggle_check_button.setText("勾选同步" if any_unchecked else "取消勾选")
+
+        show_sides = not in_ignored and (bool(conflicts) or bool(relocated))
+        self.ctx_use_left_button.setVisible(show_sides)
+        self.ctx_use_right_button.setVisible(show_sides)
+        if show_sides:
+            if relocated and not conflicts:
+                self.ctx_use_left_button.setText("按 ① 整理")
+                self.ctx_use_right_button.setText("按 ② 整理")
+                self.ctx_use_left_button.setToolTip("将选中项的 ② 路径整理为与 ① 一致并勾选")
+                self.ctx_use_right_button.setToolTip("将选中项的 ① 路径整理为与 ② 一致并勾选")
+            else:
+                self.ctx_use_left_button.setText("采用 ①")
+                self.ctx_use_right_button.setText("采用 ②")
+                self.ctx_use_left_button.setToolTip("为选中项采用文件夹 ① 版本并勾选同步")
+                self.ctx_use_right_button.setToolTip("为选中项采用文件夹 ② 版本并勾选同步")
+
+        self.session_ignore_button.setVisible(bool(count))
+        self.session_ignore_button.setEnabled(bool(count))
+        if in_ignored:
+            self.session_ignore_button.setText(f"恢复选中 ({count:,})" if count > 1 else "恢复此项")
+            self.session_ignore_button.setIcon(interface_icon("restore", 13, T.INK_SECONDARY))
+            self.session_ignore_button.setToolTip("将选中的项目恢复回主差异列表（保留原有方向与勾选状态）")
+        else:
+            self.session_ignore_button.setText(f"本次忽略 ({count:,})" if count > 1 else "本次忽略")
+            self.session_ignore_button.setIcon(interface_icon("eye_off", 13, T.INK_SECONDARY))
+            self.session_ignore_button.setToolTip(
+                "将当前选中行从本次列表隐藏并在同步时跳过（不修改永久忽略规则，可在「本次忽略」标签页随时恢复）"
+            )
+        self.restore_ignored_button.setVisible(in_ignored and bool(ignored_total))
+        self.restore_ignored_button.setEnabled(bool(ignored_total))
+        self.restore_ignored_button.setText(f"全部恢复 ({ignored_total:,})" if ignored_total else "全部恢复")
+
+    def _open_folder_path(self, path: Path):
+        try:
+            open_local_folder(path)
+        except Exception as error:
+            self._message(self, "无法打开文件夹", str(error))
+
+    def _build_folder_context_menu(self, folder: str):
+        if not self.model.editable or self.plan is None or not self.plan.differences:
+            return None
+        prefix = f"{folder}/" if folder else ""
+        active_count = sum(
+            1 for diff in self.model.active_differences() if not prefix or in_folder(diff, prefix)
+        )
+        ignored_count = sum(
+            1 for diff in self.model.ignored_differences() if not prefix or in_folder(diff, prefix)
+        )
+        if not active_count and not ignored_count:
+            return None
+
+        menu = RoundedMenu(self)
+        summary = self.folder_tree.summaries.get(folder)
+        display_path = summary.path if summary is not None and summary.path else folder
+        title = display_path.rpartition("/")[2] if display_path else "全部目录"
+        sub_parts = []
+        if active_count:
+            sub_parts.append(f"差异 {active_count:,} 项")
+        if ignored_count:
+            sub_parts.append(f"已本次忽略 {ignored_count:,} 项")
+        menu.add_header(title, " · ".join(sub_parts))
+
+        if active_count:
+            checked, ready = self.model.folder_check_counts().get(folder, (0, 0))
+            if ready and checked < ready:
+                chk = menu.addAction(
+                    interface_icon("check_box", 15, T.ACCENT),
+                    f"勾选此目录参与同步（{ready - checked:,} 项）" if checked else f"勾选此目录参与同步（{ready:,} 项）",
+                )
+                chk.triggered.connect(lambda _=False, key=folder: self.model.set_folder_included(key, True))
+            if checked:
+                unchk = menu.addAction(
+                    interface_icon("uncheck_box", 15, T.MUTED),
+                    f"取消勾选此目录（{checked:,} 项）",
+                )
+                unchk.triggered.connect(lambda _=False, key=folder: self.model.set_folder_included(key, False))
+            ignore_act = menu.addAction(
+                interface_icon("eye_off", 15, T.MUTED),
+                f"本次忽略此目录（{active_count:,} 项）",
+            )
+            ignore_act.triggered.connect(lambda _=False, key=folder: self.model.set_folder_ignored(key, True))
+
+        if ignored_count:
+            restore_act = menu.addAction(
+                interface_icon("restore", 15, T.ACCENT),
+                f"恢复此目录已忽略项（{ignored_count:,} 项）",
+            )
+            restore_act.triggered.connect(lambda _=False, key=folder: self.model.set_folder_ignored(key, False))
+
+        left_label, right_label = self.model.folder_headers
+        left_dir = self.plan.left_root / display_path if display_path else self.plan.left_root
+        right_dir = self.plan.right_root / display_path if display_path else self.plan.right_root
+        open_verb = "在访达中打开" if sys.platform == "darwin" else "在文件夹中打开"
+        existing_dirs = [
+            (side_label, path_obj, color)
+            for side_label, path_obj, color in (
+                (left_label, left_dir, T.ACCENT),
+                (right_label, right_dir, T.SIDE2),
+            )
+            if path_obj.is_dir()
+        ]
+        if existing_dirs:
+            menu.add_section("本地目录")
+            for side_label, path_obj, color in existing_dirs:
+                act = menu.addAction(interface_icon("folder_open", 15, color), f"{open_verb} {side_label}")
+                act.triggered.connect(lambda _=False, p=path_obj: self._open_folder_path(p))
+        return menu
+
+    def _show_folder_context_menu(self, pos: QPoint):
+        if not self.model.editable or self.plan is None or not self.plan.differences:
+            return
+        item = self.folder_tree.itemAt(pos)
+        if item is None:
+            return
+        self.folder_tree.setCurrentItem(item)
+        folder = item.data(0, Qt.ItemDataRole.UserRole) or ""
+        menu = self._build_folder_context_menu(folder)
+        if menu is not None:
+            menu.exec(self.folder_tree.viewport().mapToGlobal(pos))
+            menu.deleteLater()
+
+    def _build_table_context_menu(self, rows: list[int]):
+        if self.plan is None or not rows:
+            return None
+        menu = RoundedMenu(self)
+        editable = self.model.editable
+        left_label, right_label = self.model.folder_headers
+        single = len(rows) == 1
+
+        if single:
+            diff = self.model.difference_at(rows[0])
+            if diff is None:
+                menu.deleteLater()
+                return None
+            filename = Path(diff.relative_path).name
+            if len(filename) > 32:
+                filename = filename[:29] + "…"
+            parent_dir = diff.relative_path.rpartition("/")[0]
+            action_text = self.model.index(rows[0], 3).data(Qt.ItemDataRole.DisplayRole) or ""
+            subtitle = f"{parent_dir} · {action_text}" if parent_dir else action_text
+            menu.add_header(filename, subtitle)
+        else:
+            all_ignored = all(self.model.is_ignored(r) for r in rows)
+            menu.add_header(
+                f"已选中 {len(rows):,} 行",
+                "当前处于本次忽略" if all_ignored else "以下操作仅针对当前高亮行",
+            )
+
+        if editable:
+            ignored_rows = [r for r in rows if self.model.is_ignored(r)]
+            active_rows = [r for r in rows if not self.model.is_ignored(r)]
+            if active_rows:
+                ready = [r for r in active_rows if not self.model.needs_decision(r)]
+                if ready:
+                    unchecked = any(not self.model.is_included(r) for r in ready)
+                    if single:
+                        toggle_label = "勾选参与同步" if unchecked else "取消勾选（本次跳过）"
+                    else:
+                        toggle_label = (
+                            f"勾选参与同步（{len(ready):,} 项）" if unchecked else f"取消勾选（{len(ready):,} 项）"
+                        )
+                    toggle_icon = interface_icon("check_box" if unchecked else "uncheck_box", 15, T.ACCENT if unchecked else T.MUTED)
+                    act = menu.addAction(toggle_icon, toggle_label)
+                    act.triggered.connect(lambda _=False, targets=ready, inc=unchecked: self.model.set_rows_included(targets, inc))
+
+                ignore_label = "本次忽略（隐藏并跳过）" if single else f"本次忽略（{len(active_rows):,} 项）"
+                ignore_act = menu.addAction(interface_icon("eye_off", 15, T.MUTED), ignore_label)
+                ignore_act.triggered.connect(lambda _=False, targets=active_rows: self.model.set_rows_ignored(targets, True))
+
+                conflicts = []
+                relocated = []
+                for r in active_rows:
+                    diff = self.model.difference_at(r)
+                    if diff is None:
+                        continue
+                    if diff.is_relocated:
+                        relocated.append(r)
+                    elif diff.left is not None and diff.right is not None:
+                        conflicts.append(r)
+                current_action = self.model.index(rows[0], 3).data(Qt.ItemDataRole.EditRole) if single else None
+                if conflicts:
+                    menu.add_section("同步方向" if single else f"批量选择版本（{len(conflicts):,} 项）")
+                    for act_enum, side_label, color in (
+                        (Action.LEFT_TO_RIGHT, left_label, T.ACCENT),
+                        (Action.RIGHT_TO_LEFT, right_label, T.SIDE2),
+                    ):
+                        suffix = ""
+                        if single and current_action == act_enum.value and self.model.is_included(rows[0]):
+                            suffix = "  ✓"
+                        elif not single:
+                            suffix = f"（{len(conflicts):,} 项）"
+                        item_act = menu.addAction(interface_icon("dot", 14, color), f"采用 {side_label}{suffix}")
+                        item_act.triggered.connect(
+                            lambda _=False, a=act_enum, targets=conflicts: self.model.set_rows_action(targets, a)
+                        )
+                if relocated:
+                    menu.add_section("整理文件位置" if single else f"批量整理位置（{len(relocated):,} 项）")
+                    for act_enum, caption, color in (
+                        (Action.ALIGN_RIGHT, f"按 {left_label} 位置整理 ②", T.ACCENT),
+                        (Action.ALIGN_LEFT, f"按 {right_label} 位置整理 ①", T.SIDE2),
+                    ):
+                        suffix = ""
+                        if single and current_action == act_enum.value and self.model.is_included(rows[0]):
+                            suffix = "  ✓"
+                        elif not single:
+                            suffix = f"（{len(relocated):,} 项）"
+                        item_act = menu.addAction(interface_icon("move", 15, color), f"{caption}{suffix}")
+                        item_act.triggered.connect(
+                            lambda _=False, a=act_enum, targets=relocated: self.model.set_rows_action(targets, a)
+                        )
+            elif ignored_rows:
+                restore_label = "恢复此项到主列表" if single else f"恢复选中项目（{len(ignored_rows):,} 项）"
+                restore_act = menu.addAction(interface_icon("restore", 15, T.ACCENT), restore_label)
+                restore_act.triggered.connect(lambda _=False, targets=ignored_rows: self.model.set_rows_ignored(targets, False))
+                total_ignored = self.model.ignored_count()
+                if total_ignored > len(ignored_rows):
+                    all_act = menu.addAction(interface_icon("restore", 15, T.INK_SECONDARY), f"全部恢复（{total_ignored:,} 项）")
+                    all_act.triggered.connect(self._restore_all_session_ignored)
+
+        if single:
+            diff = self.model.difference_at(rows[0])
+            if diff is not None:
+                left_path = self.plan.left_root / diff.relative_path if diff.left is not None else None
+                right_rel = diff.right_relative_path if diff.is_relocated else diff.relative_path
+                right_path = self.plan.right_root / right_rel if diff.right is not None else None
+                reveal_verb = "在访达中定位" if sys.platform == "darwin" else "在文件夹中定位"
+                menu.add_section("本地文件")
+                for side_label, path_obj, color in (
+                    (left_label, left_path, T.ACCENT),
+                    (right_label, right_path, T.SIDE2),
+                ):
+                    if path_obj is not None and path_obj.exists():
+                        opn = menu.addAction(interface_icon("external", 14, color), f"打开 {side_label} 中的文件")
+                        opn.triggered.connect(
+                            lambda _=False, p=path_obj: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+                        )
+                        rev = menu.addAction(interface_icon("folder_open", 15, color), f"{reveal_verb} {side_label}")
+                        rev.triggered.connect(lambda _=False, p=path_obj: self._reveal_path(p))
+                copy_act = menu.addAction(interface_icon("copy", 14, T.MUTED), "复制相对路径")
+                copy_act.triggered.connect(
+                    lambda _=False, text=diff.relative_path: QApplication.clipboard().setText(text)
+                )
+
+        if len(menu.actions()) <= 2:
+            menu.deleteLater()
+            return None
+        return menu
 
     def _show_table_context_menu(self, pos: QPoint):
         if self.plan is None:
@@ -1303,77 +1699,10 @@ class SyncWindow(QMainWindow):
         if clicked.isValid() and not self.table.selectionModel().isRowSelected(clicked.row(), clicked.parent()):
             self.table.selectRow(clicked.row())
         rows = self._selected_source_rows()
-        if not rows:
-            return
-
-        menu = RoundedMenu(self)
-        editable = self.model.editable
-        if editable:
-            ready = [r for r in rows if not self.model.needs_decision(r)]
-            if ready:
-                unchecked = any(not self.model.is_included(r) for r in ready)
-                toggle_label = f"勾选所选项目（{len(ready):,} 项）" if unchecked else f"取消勾选所选项目（{len(ready):,} 项）"
-                act = menu.addAction(toggle_label)
-                act.triggered.connect(lambda _=False, targets=ready, inc=unchecked: self.model.set_rows_included(targets, inc))
-
-            conflicts = []
-            relocated = []
-            for r in rows:
-                diff = self.model.difference_at(r)
-                if diff is None:
-                    continue
-                if diff.is_relocated:
-                    relocated.append(r)
-                elif diff.left is not None and diff.right is not None:
-                    conflicts.append(r)
-            if conflicts:
-                if menu.actions():
-                    menu.addSeparator()
-                for act_enum, caption in (
-                    (Action.LEFT_TO_RIGHT, f"采用 ① 版本并勾选（{len(conflicts):,} 项）"),
-                    (Action.RIGHT_TO_LEFT, f"采用 ② 版本并勾选（{len(conflicts):,} 项）"),
-                ):
-                    item_act = menu.addAction(caption)
-                    item_act.triggered.connect(
-                        lambda _=False, a=act_enum, targets=conflicts: self.model.set_rows_action(targets, a)
-                    )
-            if relocated:
-                if menu.actions():
-                    menu.addSeparator()
-                for act_enum, caption in (
-                    (Action.ALIGN_RIGHT, f"按 ① 位置整理 ② 并勾选（{len(relocated):,} 项）"),
-                    (Action.ALIGN_LEFT, f"按 ② 位置整理 ① 并勾选（{len(relocated):,} 项）"),
-                ):
-                    item_act = menu.addAction(caption)
-                    item_act.triggered.connect(
-                        lambda _=False, a=act_enum, targets=relocated: self.model.set_rows_action(targets, a)
-                    )
-
-        if len(rows) == 1:
-            diff = self.model.difference_at(rows[0])
-            if diff is not None:
-                if menu.actions():
-                    menu.addSeparator()
-                left_path = self.plan.left_root / diff.relative_path if diff.left is not None else None
-                right_rel = diff.right_relative_path if diff.is_relocated else diff.relative_path
-                right_path = self.plan.right_root / right_rel if diff.right is not None else None
-                reveal_verb = "在访达中定位" if sys.platform == "darwin" else "在文件夹中定位"
-                for side_name, path_obj in (("①", left_path), ("②", right_path)):
-                    if path_obj is not None and path_obj.exists():
-                        rev = menu.addAction(f"{reveal_verb} {side_name} 文件")
-                        rev.triggered.connect(lambda _=False, p=path_obj: self._reveal_path(p))
-                        opn = menu.addAction(f"打开 {side_name} 文件")
-                        opn.triggered.connect(
-                            lambda _=False, p=path_obj: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
-                        )
-                copy_act = menu.addAction("复制相对路径")
-                copy_act.triggered.connect(
-                    lambda _=False, text=diff.relative_path: QApplication.clipboard().setText(text)
-                )
-
-        if menu.actions():
+        menu = self._build_table_context_menu(rows)
+        if menu is not None:
             menu.exec(self.table.viewport().mapToGlobal(pos))
-        menu.deleteLater()
+            menu.deleteLater()
 
     def _reveal_path(self, path: Path):
         try:
@@ -1384,10 +1713,12 @@ class SyncWindow(QMainWindow):
     def _visible_selection_counts(self, rows=None):
         if rows is None and not self.proxy.is_filtered:
             to_right, to_left, _, unresolved, moves = self.model.counts()
-            total = self.model.rowCount()
+            total = self.model.rowCount() - self.model.ignored_count()
             return to_right + to_left + moves, total - unresolved, unresolved
         checked = ready = pending = 0
         for row in (self._visible_source_rows() if rows is None else rows):
+            if self.model.is_ignored(row):
+                continue
             if self.model.needs_decision(row):
                 pending += 1
             else:
@@ -1664,11 +1995,24 @@ class SyncWindow(QMainWindow):
     def _change_filter(self):
         checked = self.filter_group.checkedButton()
         category = checked.property("category") if checked is not None else "all"
+        mode_changed = (self.proxy.category == "ignored") != (category == "ignored")
+        self.proxy.category = category
+        if mode_changed and self.plan is not None and self.result is None:
+            self._sync_folder_tree_differences()
         self.proxy.filter_by(category, self.search.text(), self.folder_tree.scope)
         self._select_first()
         self._refresh_controls()
 
     def _clear_view(self):
+        if (
+            self.plan is not None
+            and self.result is None
+            and self.proxy.category != "ignored"
+            and self.model.ignored_count() == len(self.plan.differences)
+            and self.model.ignored_count() > 0
+        ):
+            self.filter_buttons["ignored"].click()
+            return
         self.folder_tree.setCurrentItem(self.folder_tree.items_by_key[""])
         self._reset_filters(RESULT_FILTERS if self.result else PLAN_FILTERS)
         self._change_filter()
@@ -1699,20 +2043,45 @@ class SyncWindow(QMainWindow):
         self.table.selectRow(row)
 
     def _show_details(self):
+        self._sync_session_ignore_buttons()
+        self.table.viewport().update()
         rows = self.table.selectionModel().selectedRows()
-        self.detail.setVisible(bool(rows))
+        in_ignored = self.proxy.category == "ignored"
+        ignored_total = self.model.ignored_count()
+        show_bar = bool(rows) or (in_ignored and bool(ignored_total) and self.model.editable)
+        self.detail.setVisible(show_bar)
+        is_multi = len(rows) > 1
+        if self.detail.property("multiSelect") != is_multi:
+            self.detail.setProperty("multiSelect", is_multi)
+            repolish(self.detail)
+        if not show_bar:
+            return
         if not rows:
+            self.detail_heading.setText("本次忽略")
+            if self.detail_heading.property("tone") != "neutral":
+                self.detail_heading.setProperty("tone", "neutral")
+                repolish(self.detail_heading)
+            self.detail_text.hide()
+            self.detail_dot.hide()
+            self.detail_reason.set_full_text(f"共 {ignored_total:,} 项将在本次同步中跳过，选中行可单条恢复，或点右侧全部恢复。")
+            self.detail_reason.setToolTip("")
             return
         if len(rows) > 1:
-            self.detail_heading.setText(f"已选 {len(rows):,} 项")
+            self.detail_heading.setText(f"已选中 {len(rows):,} 行")
             if self.detail_heading.property("tone") != "info":
                 self.detail_heading.setProperty("tone", "info")
                 repolish(self.detail_heading)
-            self.detail_text.set_full_text("批量操作")
-            self.detail_reason.set_full_text("可按空格键切换勾选，或右键批量设置同步方向。")
+            self.detail_text.hide()
+            self.detail_dot.hide()
+            if in_ignored:
+                self.detail_reason.set_full_text("右侧操作仅针对当前高亮的已忽略行。")
+            else:
+                self.detail_reason.set_full_text("右侧操作仅针对当前高亮行（左侧蓝勾决定是否同步）。")
             self.detail_reason.setToolTip("")
             return
 
+        self.detail_text.show()
+        self.detail_dot.show()
         source = self.proxy.mapToSource(rows[0])
         entry = self.model.difference_at(source.row())
         if entry is None:
@@ -1735,6 +2104,9 @@ class SyncWindow(QMainWindow):
             else:
                 heading, tone = "已跳过", "neutral"
             reason = action_index.data(Qt.ItemDataRole.ToolTipRole)
+        elif self.model.is_ignored(source.row()):
+            heading, tone = "本次忽略", "neutral"
+            reason = "本次同步将跳过此项，可点右侧「恢复此项」或行内图标恢复。"
         elif self.model.needs_decision(source.row()):
             if entry.is_relocated:
                 heading, tone = "位置不同", "relocated"
@@ -1782,7 +2154,11 @@ class SyncWindow(QMainWindow):
         self.detail_reason.setToolTip(f"{tooltip}\n{reason}")
 
     def _actions_changed(self):
-        checks = self.model.folder_check_counts() if self.plan and not self.plan_applied else None
+        checks = (
+            self.model.folder_check_counts()
+            if self.plan and not self.plan_applied and self.proxy.category != "ignored"
+            else None
+        )
         self.folder_tree.set_check_counts(checks)
         self._select_first()
         self._refresh_controls()
@@ -1791,7 +2167,7 @@ class SyncWindow(QMainWindow):
         folder = self.folder_tree.summary
         folder_name = folder.path or "全部目录"
         prefix = f"{folder.path}  ·  " if folder.path else ""
-        if self.proxy.category != "all" or self.proxy.query:
+        if self.proxy.category not in ("all", "ignored") or self.proxy.query:
             summary_text = f"{prefix}显示 {self.proxy.rowCount():,} / {folder.total:,} 项"
         else:
             summary_text = f"{prefix}本层 {folder.direct:,}  ·  共 {folder.total:,} 项"
@@ -1799,21 +2175,34 @@ class SyncWindow(QMainWindow):
         self.scope_summary.setToolTip(f"{folder_name}\n本层 {folder.direct:,} 项，含子目录共 {folder.total:,} 项")
 
         if self.result is None:
-            checks = self.folder_tree.subtree_checks or {}
-            ready = checks.get(self.folder_tree.scope, (0, 0))[1]
+            in_ignored = self.proxy.category == "ignored"
+            if in_ignored:
+                active_summaries = summarize_folders(self.model.active_differences())
+                active_folder = active_summaries.get(self.folder_tree.scope, active_summaries[""])
+                checks = self.model.folder_check_counts()
+                scope_key = self.folder_tree.scope if self.folder_tree.scope in active_summaries else ""
+            else:
+                active_folder = folder
+                checks = self.folder_tree.subtree_checks or {}
+                scope_key = self.folder_tree.scope
+            ready = checks.get(scope_key, (0, 0))[1]
             _, plan_relocated = self.model.relocated_counts()
+            ignored_total = self.model.ignored_count()
             counts = {
-                "all": folder.total,
-                "pending": folder.total - ready,
-                "left": folder.first_only,
-                "right": folder.second_only,
-                "both": folder.different,
-                "relocated": folder.relocated,
+                "all": active_folder.total,
+                "pending": active_folder.total - ready,
+                "left": active_folder.first_only,
+                "right": active_folder.second_only,
+                "both": active_folder.different,
+                "relocated": active_folder.relocated,
+                "ignored": ignored_total,
             }
             for _, key, _ in PLAN_FILTERS:
                 chip = self.filter_buttons[key]
                 if key == "relocated":
                     chip.setVisible(bool(plan_relocated))
+                elif key == "ignored":
+                    chip.setVisible(bool(ignored_total))
                 chip.set_count(counts[key])
         else:
             prefix = f"{self.folder_tree.scope}/" if self.folder_tree.scope else ""
@@ -1862,6 +2251,8 @@ class SyncWindow(QMainWindow):
             self.swap_button.setToolTip("互换文件夹 ① 与 ②")
         self.versions_button.setEnabled(not busy)
         self.table.setColumnHidden(INCLUDE_COLUMN, self.plan_applied)
+        self.table.setColumnHidden(IGNORE_COLUMN, self.plan_applied)
+        self.model.set_ignore_header("恢复" if self.proxy.category == "ignored" else "忽略")
 
         ignore_caption = f"忽略规则 ({len(self.ignore_patterns)})" if self.ignore_patterns else "忽略规则"
         self.ignore_button.setText(ignore_caption)
@@ -2031,9 +2422,24 @@ class SyncWindow(QMainWindow):
             self.empty_icon.setPixmap(self.empty_symbols["scan"])
             self._show_scan_progress()
         elif has_differences:
-            self.empty_icon.setPixmap(self.empty_symbols["search"])
-            self.empty_title.setText("没有匹配的结果" if self.result is not None else "没有匹配的差异")
-            self.empty_help.set_full_text("可以清除搜索词或切换上方筛选条件。")
+            all_ignored = (
+                self.result is None
+                and self.proxy.category != "ignored"
+                and self.model.ignored_count() == len(self.plan.differences)
+                and self.model.ignored_count() > 0
+            )
+            if all_ignored:
+                self.empty_icon.setPixmap(self.empty_symbols["info"])
+                self.empty_title.setText("当前差异均已本次忽略")
+                self.empty_help.set_full_text(
+                    f"共 {self.model.ignored_count():,} 项将在本次同步中跳过，可前往「本次忽略」查看或恢复。"
+                )
+                self.clear_filters_button.setText("查看本次忽略")
+            else:
+                self.empty_icon.setPixmap(self.empty_symbols["search"])
+                self.empty_title.setText("没有匹配的结果" if self.result is not None else "没有匹配的差异")
+                self.empty_help.set_full_text("可以清除搜索词或切换上方筛选条件。")
+                self.clear_filters_button.setText("查看全部项目")
         elif has_plan:
             self.empty_icon.setPixmap(self.empty_symbols["info" if self.plan.issues else "check"])
             self.empty_title.setText("部分路径未纳入比较" if self.plan.issues else "两处文件内容一致")
@@ -2130,6 +2536,7 @@ class SyncWindow(QMainWindow):
             )
         else:
             self.result_summary = f"{prefix}{result.copied:,} 项已同步  ·  {skipped:,} 项已跳过  ·  {failed:,} 项失败"
+        self.folder_tree.set_differences(self.plan.differences)
         self.folder_tree.setCurrentItem(self.folder_tree.items_by_key[""])
         self._reset_filters(RESULT_FILTERS)
         self.model.set_results(result.files)

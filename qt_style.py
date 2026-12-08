@@ -8,7 +8,7 @@ from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget,
+    QApplication, QDialog, QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget, QWidgetAction,
 )
 
 from app_runtime import SETTINGS_FILE
@@ -49,6 +49,8 @@ class Theme:
     ACCENT_SOFT_BORDER_HOVER: str
     ACCENT_TEXT: str
     SELECTION_BG: str
+    ROW_SELECT_BG: str
+    ROW_SELECT_BAR: str
     COUNT_BG: str
     COUNT_FG: str
     COUNT_SELECTED_BG: str
@@ -133,6 +135,8 @@ LIGHT_THEME = Theme(
     ACCENT_SOFT_BORDER_HOVER="#93C5FD",
     ACCENT_TEXT="#1D4ED8",
     SELECTION_BG="#EEF4FF",
+    ROW_SELECT_BG="#EEF2F6",
+    ROW_SELECT_BAR="#64748B",
     COUNT_BG="#E2E8F0",
     COUNT_FG="#475569",
     COUNT_SELECTED_BG="#DBEAFE",
@@ -218,6 +222,8 @@ DARK_THEME = Theme(
     ACCENT_SOFT_BORDER_HOVER="#3B63B0",
     ACCENT_TEXT="#60A5FA",
     SELECTION_BG="#1A2B48",
+    ROW_SELECT_BG="#202B3D",
+    ROW_SELECT_BAR="#94A3B8",
     COUNT_BG="#243146",
     COUNT_FG="#CBD5E1",
     COUNT_SELECTED_BG="#1E3A6E",
@@ -466,13 +472,46 @@ class ButtonFocusFilter(QObject):
 
 
 class RoundedMenu(QMenu):
-    """Crisp frameless popup menu with clean anti-aliased rounded borders."""
+    """Crisp frameless popup menu with clean anti-aliased rounded borders and semantic headers."""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
         self.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMinimumWidth(212)
+
+    def add_header(self, title: str, subtitle: str = "") -> None:
+        container = QWidget(self)
+        box = QVBoxLayout(container)
+        box.setContentsMargins(12, 8, 12, 6)
+        box.setSpacing(2)
+        title_lbl = QLabel(title, container)
+        title_lbl.setProperty("role", "menuHeaderTitle")
+        box.addWidget(title_lbl)
+        if subtitle:
+            sub_lbl = QLabel(subtitle, container)
+            sub_lbl.setProperty("role", "menuHeaderSub")
+            box.addWidget(sub_lbl)
+        action = QWidgetAction(self)
+        action.setDefaultWidget(container)
+        action.setEnabled(False)
+        self.addAction(action)
+        self.addSeparator()
+
+    def add_section(self, title: str) -> None:
+        if self.actions() and not self.actions()[-1].isSeparator():
+            self.addSeparator()
+        container = QWidget(self)
+        box = QHBoxLayout(container)
+        box.setContentsMargins(12, 4, 12, 2)
+        lbl = QLabel(title, container)
+        lbl.setProperty("role", "menuSection")
+        box.addWidget(lbl)
+        action = QWidgetAction(self)
+        action.setDefaultWidget(container)
+        action.setEnabled(False)
+        self.addAction(action)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -803,16 +842,23 @@ QFrame[role="detailBar"] {{
     background: {T.BG_SUBTLE}; border: none; border-top: 1px solid {T.BORDER_SUBTLE};
     border-bottom-left-radius: 11px; border-bottom-right-radius: 11px;
 }}
+QFrame[role="detailBar"][multiSelect="true"] {{
+    background: {T.ROW_SELECT_BG}; border-top: 1px solid {T.BORDER_STRONG};
+}}
 QFrame[role="vDivider"] {{ background: {T.BORDER_SUBTLE}; border: none; }}
 
 QPushButton {{
     background: {T.BG_SURFACE}; color: {T.INK_SECONDARY}; border: 1px solid {T.BORDER_STRONG};
-    border-radius: 8px; padding: 0 12px; font-size: 13px; font-weight: 600; min-height: 32px;
+    border-radius: 8px; padding: 0 12px; font-size: 13px; font-weight: 600; min-height: 30px;
 }}
 QPushButton:hover {{ background: {T.BG_HOVER}; border-color: {T.SUBTLE_TEXT}; color: {T.INK}; }}
 QPushButton:pressed {{ background: {T.BG_TRACK}; }}
 QPushButton[keyboardFocus="true"]:focus {{ border-color: {T.ACCENT}; }}
 QPushButton:disabled {{ color: {T.SUBTLE_TEXT}; background: {T.BG_SUBTLE}; border-color: {T.BORDER_SUBTLE}; }}
+
+QPushButton[role="filterTab"] {{
+    background: transparent; border: none; padding: 0; min-height: 0;
+}}
 
 QPushButton[role="ghostDanger"] {{
     background: transparent; color: {T.MUTED}; border: 1px solid transparent; padding: 0 10px; font-weight: 600;
@@ -822,14 +868,31 @@ QPushButton[role="ghostDanger"]:disabled {{ color: {T.SUBTLE_TEXT}; background: 
 
 QPushButton[role="small"] {{
     background: {T.BG_SUBTLE}; color: {T.INK_SECONDARY}; border: 1px solid {T.BORDER_SUBTLE};
-    border-radius: 7px; padding: 0 12px; font-size: 12px; min-height: 28px;
+    border-radius: 7px; padding: 0 12px; font-size: 12px; min-height: 26px;
 }}
 QPushButton[role="small"]:hover {{ background: {T.BG_HOVER}; border-color: {T.BORDER_STRONG}; color: {T.INK}; }}
 QPushButton[role="small"]:disabled {{ color: {T.SUBTLE_TEXT}; background: {T.BG_SUBTLE}; border-color: {T.DIVIDER}; }}
 
+QPushButton[role="ctxBtn"] {{
+    background: {T.BG_SURFACE}; color: {T.INK_SECONDARY}; border: 1px solid {T.BORDER_STRONG};
+    border-radius: 6px; padding: 0 10px; font-size: 12px; font-weight: 600; min-height: 24px;
+}}
+QPushButton[role="ctxBtn"]:hover {{ background: {T.BG_HOVER}; border-color: {T.SUBTLE_TEXT}; color: {T.INK}; }}
+QPushButton[role="ctxBtn"]:disabled {{ color: {T.SUBTLE_TEXT}; background: {T.BG_SUBTLE}; border-color: {T.BORDER_SUBTLE}; }}
+QPushButton[role="ctxSide1"] {{
+    background: {T.ACCENT_SOFT}; color: {T.ACCENT_TEXT}; border: 1px solid {T.ACCENT_SOFT_BORDER};
+    border-radius: 6px; padding: 0 10px; font-size: 12px; font-weight: 600; min-height: 24px;
+}}
+QPushButton[role="ctxSide1"]:hover {{ background: {T.ACCENT_SOFT_HOVER}; border-color: {T.ACCENT_SOFT_BORDER_HOVER}; }}
+QPushButton[role="ctxSide2"] {{
+    background: {T.SIDE2_SOFT}; color: {T.SIDE2_TEXT}; border: 1px solid {T.SIDE2_SOFT_BORDER};
+    border-radius: 6px; padding: 0 10px; font-size: 12px; font-weight: 600; min-height: 24px;
+}}
+QPushButton[role="ctxSide2"]:hover {{ background: {T.SIDE2_SOFT_HOVER}; border-color: {T.SIDE2_SOFT_BORDER_HOVER}; }}
+
 QPushButton[role="swapBtn"] {{
     background: {T.BG_SURFACE}; border: 1px solid {T.BORDER_STRONG};
-    border-radius: 15px; padding: 0; min-height: 30px;
+    border-radius: 15px; padding: 0; min-height: 28px;
 }}
 QPushButton[role="swapBtn"]:hover {{ background: {T.BG_HOVER}; border-color: {T.ACCENT}; }}
 QPushButton[role="swapBtn"]:pressed {{ background: {T.BG_TRACK}; }}
@@ -846,7 +909,7 @@ QPushButton[role="sidebarToggle"]:checked {{
 
 QPushButton[role="primary"] {{
     background: {T.ACCENT}; color: #FFFFFF; border: 1px solid {T.ACCENT};
-    padding: 0 16px; font-weight: 700; min-height: 32px;
+    padding: 0 16px; font-weight: 700; min-height: 30px;
 }}
 QPushButton[role="primary"]:hover {{ background: {T.ACCENT_HOVER}; border-color: {T.ACCENT_HOVER}; color: #FFFFFF; }}
 QPushButton[role="primary"]:pressed {{ background: {T.ACCENT_PRESSED}; border-color: {T.ACCENT_PRESSED}; }}
@@ -855,7 +918,7 @@ QPushButton[role="primary"]:disabled {{ background: {T.BORDER_SUBTLE}; color: {T
 
 QPushButton[role="primarySide2"] {{
     background: {T.SIDE2_BTN}; color: #FFFFFF; border: 1px solid {T.SIDE2_BTN};
-    padding: 0 16px; font-weight: 700; min-height: 32px;
+    padding: 0 16px; font-weight: 700; min-height: 30px;
 }}
 QPushButton[role="primarySide2"]:hover {{ background: {T.SIDE2_BTN_HOVER}; border-color: {T.SIDE2_BTN_HOVER}; color: #FFFFFF; }}
 QPushButton[role="primarySide2"]:pressed {{ background: {T.SIDE2_BTN_PRESSED}; border-color: {T.SIDE2_BTN_PRESSED}; }}
@@ -863,7 +926,7 @@ QPushButton[role="primarySide2"][keyboardFocus="true"]:focus {{ border: 2px soli
 QPushButton[role="primarySide2"]:disabled {{ background: {T.BORDER_SUBTLE}; color: {T.SUBTLE_TEXT}; border-color: {T.BORDER_SUBTLE}; }}
 
 QPushButton[role="danger"] {{
-    background: {T.ROSE}; color: #FFFFFF; border: 1px solid {T.ROSE}; padding: 0 16px; font-weight: 700; min-height: 32px;
+    background: {T.ROSE}; color: #FFFFFF; border: 1px solid {T.ROSE}; padding: 0 16px; font-weight: 700; min-height: 30px;
 }}
 QPushButton[role="danger"]:hover {{ background: {T.ROSE_HOVER}; border-color: {T.ROSE_HOVER}; color: #FFFFFF; }}
 
@@ -891,7 +954,7 @@ QPushButton[role="iconClose"]:hover {{ background: {T.BG_HOVER}; }}
 
 QLineEdit {{
     background: {T.BG_SUBTLE}; color: {T.INK}; border: 1px solid {T.BORDER_SUBTLE}; border-radius: 8px;
-    padding: 0 10px; min-height: 32px; selection-background-color: {T.COUNT_SELECTED_BG}; selection-color: {T.INK};
+    padding: 0 10px; min-height: 30px; selection-background-color: {T.COUNT_SELECTED_BG}; selection-color: {T.INK};
 }}
 QLineEdit:hover {{ border-color: {T.BORDER_STRONG}; }}
 QLineEdit:focus {{ background: {T.BG_SURFACE}; border-color: {T.ACCENT}; }}
@@ -924,9 +987,13 @@ QPlainTextEdit {{
     border-radius: 8px; padding: 10px 12px; font-size: 12px;
 }}
 QMenu {{ background: transparent; border: none; padding: 6px; }}
-QMenu::item {{ padding: 7px 24px 7px 12px; border-radius: 6px; font-size: 13px; color: {T.INK}; }}
+QMenu::item {{ padding: 7px 18px 7px 12px; border-radius: 6px; font-size: 13px; color: {T.INK}; }}
 QMenu::item:selected {{ color: {T.ACCENT_TEXT}; background: {T.ACCENT_SOFT}; }}
+QMenu::icon {{ padding-left: 8px; }}
 QMenu::separator {{ height: 1px; background: {T.BORDER_SUBTLE}; margin: 4px 8px; }}
+QLabel[role="menuHeaderTitle"] {{ font-size: 13px; font-weight: 700; color: {T.INK}; }}
+QLabel[role="menuHeaderSub"] {{ font-size: 11px; color: {T.MUTED}; }}
+QLabel[role="menuSection"] {{ font-size: 11px; font-weight: 600; color: {T.SUBTLE_TEXT}; }}
 """
 
 
@@ -1248,5 +1315,33 @@ def interface_icon(
         path.quadTo(19.5, 19, 14.5, 19)
         path.lineTo(9.5, 19)
         painter.drawPath(path)
+    elif name == "eye_off":
+        path = QPainterPath(QPointF(3.2, 12))
+        path.quadTo(12, 4.8, 20.8, 12)
+        path.quadTo(12, 19.2, 3.2, 12)
+        painter.drawPath(path)
+        painter.drawEllipse(QRectF(9.5, 9.5, 5, 5))
+        line((4.5, 4.5), (19.5, 19.5))
+    elif name == "copy":
+        painter.drawRoundedRect(QRectF(8.5, 8.5, 11, 11.5), 2.0, 2.0)
+        path = QPainterPath(QPointF(15.5, 8.5))
+        path.lineTo(15.5, 6)
+        path.quadTo(15.5, 4, 13.5, 4)
+        path.lineTo(6.5, 4)
+        path.quadTo(4.5, 4, 4.5, 6)
+        path.lineTo(4.5, 13.5)
+        path.quadTo(4.5, 15.5, 6.5, 15.5)
+        path.lineTo(8.5, 15.5)
+        painter.drawPath(path)
+    elif name == "check_box":
+        painter.drawRoundedRect(QRectF(4, 4, 16, 16), 3.2, 3.2)
+        line((8, 12.2), (10.8, 15), (16.2, 9.2))
+    elif name == "uncheck_box":
+        painter.drawRoundedRect(QRectF(4, 4, 16, 16), 3.2, 3.2)
+        line((8.5, 12), (15.5, 12))
+    elif name == "dot":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QPointF(12, 12), 4.8, 4.8)
     painter.end()
     return QIcon(pixmap)

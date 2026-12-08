@@ -5,12 +5,12 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QEvent, QModelIndex, QPersistentModelIndex, QPoint, QPointF, QRect, QRectF, Qt, Signal,
+    QAbstractTableModel, QEvent, QModelIndex, QPersistentModelIndex, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal,
 )
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableView
+from PySide6.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableView, QToolTip
 
-from qt_style import RoundedMenu, T, draw_chevron, draw_sync_checkbox
+from qt_style import RoundedMenu, T, draw_chevron, draw_sync_checkbox, interface_icon
 from qt_folders import difference_paths, folder_lineage, in_folder
 from sync_engine import Action, Outcome
 
@@ -23,9 +23,12 @@ _INCLUDED_ROLE = SORT_ROLE + 4
 _NEWER_ROLE = SORT_ROLE + 5
 _PENDING_ROLE = SORT_ROLE + 6
 _RELOCATED_ROLE = SORT_ROLE + 7
+_IGNORED_ROLE = SORT_ROLE + 8
+_EDITABLE_ROLE = SORT_ROLE + 9
 _ACTION_COLUMN = 3
 INCLUDE_COLUMN = 4
-_HEADERS = ("文件", "文件夹 ①", "文件夹 ②", "同步方式", "同步")
+IGNORE_COLUMN = 5
+_HEADERS = ("文件", "文件夹 ①", "文件夹 ②", "同步方式", "同步", "忽略")
 _ACTION_LABELS = {
     Action.LEFT_TO_RIGHT: "用 ① 补齐 ②",
     Action.RIGHT_TO_LEFT: "用 ② 补齐 ①",
@@ -147,14 +150,18 @@ def _build_row_display(difference) -> _RowDisplay:
 
 class DifferenceModel(QAbstractTableModel):
     actions_changed = Signal()
+    ignored_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.folder_headers = ("文件夹 ①", "文件夹 ②")
+        self.ignore_header = "忽略"
         self._differences = ()
         self._rows = ()
         self._actions = []
         self._included = []
+        self._ignored = []
+        self._pre_ignore_included = []
         self._results = {}
         self._editable = True
 
@@ -164,6 +171,8 @@ class DifferenceModel(QAbstractTableModel):
         self._rows = tuple(_build_row_display(difference) for difference in self._differences)
         self._actions = [_default_action(difference) for difference in self._differences]
         self._included = [action is not None for action in self._actions]
+        self._ignored = [False] * len(self._differences)
+        self._pre_ignore_included = list(self._included)
         self._results.clear()
         self.endResetModel()
         self.actions_changed.emit()
@@ -190,17 +199,39 @@ class DifferenceModel(QAbstractTableModel):
         return self._editable
 
     def is_included(self, row):
-        return self._included[row]
+        return self._included[row] and not self._ignored[row]
+
+    def is_ignored(self, row):
+        return 0 <= row < len(self._ignored) and self._ignored[row]
+
+    def ignored_count(self):
+        return sum(self._ignored)
+
+    def active_differences(self):
+        return tuple(
+            difference for difference, ignored in zip(self._differences, self._ignored) if not ignored
+        )
+
+    def ignored_differences(self):
+        return tuple(
+            difference for difference, ignored in zip(self._differences, self._ignored) if ignored
+        )
 
     def actions(self):
         return {
-            difference.key: action if included else Action.SKIP
-            for difference, action, included in zip(self._differences, self._actions, self._included)
+            difference.key: action if (included and not ignored) else Action.SKIP
+            for difference, action, included, ignored in zip(
+                self._differences, self._actions, self._included, self._ignored
+            )
         }
 
     def counts(self):
         to_right = to_left = overwrites = unresolved = moves = 0
-        for difference, action, included in zip(self._differences, self._actions, self._included):
+        for difference, action, included, ignored in zip(
+            self._differences, self._actions, self._included, self._ignored
+        ):
+            if ignored:
+                continue
             both_exist = difference.left is not None and difference.right is not None
             if action is None:
                 unresolved += 1
@@ -216,8 +247,8 @@ class DifferenceModel(QAbstractTableModel):
     def relocated_counts(self, folder=""):
         prefix = f"{folder}/" if folder else ""
         in_scope = total = 0
-        for difference in self._differences:
-            if not difference.is_relocated:
+        for difference, ignored in zip(self._differences, self._ignored):
+            if ignored or not difference.is_relocated:
                 continue
             total += 1
             if in_folder(difference, prefix):
@@ -230,7 +261,7 @@ class DifferenceModel(QAbstractTableModel):
         prefix = f"{folder}/" if folder else ""
         first_changed = last_changed = None
         for row, difference in enumerate(self._differences):
-            if not difference.is_relocated or not in_folder(difference, prefix):
+            if self._ignored[row] or not difference.is_relocated or not in_folder(difference, prefix):
                 continue
             if self._actions[row] == action and self._included[row]:
                 continue
@@ -249,7 +280,7 @@ class DifferenceModel(QAbstractTableModel):
         first_changed = last_changed = None
         for row in rows:
             difference = self.difference_at(row)
-            if difference is None or action not in difference.allowed_actions:
+            if difference is None or self._ignored[row] or action not in difference.allowed_actions:
                 continue
             if self._actions[row] == action and self._included[row]:
                 continue
@@ -261,17 +292,60 @@ class DifferenceModel(QAbstractTableModel):
             self._emit_changes(first_changed, last_changed)
 
     def set_rows_included(self, rows, included):
-        """Check or uncheck a specific set of source rows (ignoring unresolved rows)."""
+        """Check or uncheck a specific set of source rows (ignoring unresolved or session-ignored rows)."""
         if not self._editable:
             return
         first_changed = last_changed = None
         for row in rows:
-            if 0 <= row < len(self._differences) and self._actions[row] is not None and self._included[row] != included:
+            if (
+                0 <= row < len(self._differences)
+                and not self._ignored[row]
+                and self._actions[row] is not None
+                and self._included[row] != included
+            ):
                 self._included[row] = included
                 first_changed = row if first_changed is None else min(first_changed, row)
                 last_changed = row if last_changed is None else max(last_changed, row)
         if first_changed is not None:
             self._emit_changes(first_changed, last_changed)
+
+    def set_rows_ignored(self, rows, ignored: bool):
+        """Hide/skip or restore a set of source rows for the current review session."""
+        if not self._editable:
+            return 0
+        first_changed = last_changed = None
+        changed = 0
+        for row in rows:
+            if not (0 <= row < len(self._differences)) or self._ignored[row] == ignored:
+                continue
+            if ignored:
+                self._pre_ignore_included[row] = self._included[row]
+                self._ignored[row] = True
+                self._included[row] = False
+            else:
+                self._ignored[row] = False
+                self._included[row] = bool(self._pre_ignore_included[row]) and self._actions[row] is not None
+            changed += 1
+            first_changed = row if first_changed is None else min(first_changed, row)
+            last_changed = row if last_changed is None else max(last_changed, row)
+        if first_changed is not None:
+            self._emit_changes(first_changed, last_changed, ignored_updated=True)
+        return changed
+
+    def set_folder_ignored(self, folder: str, ignored: bool) -> int:
+        if not self._editable:
+            return 0
+        prefix = f"{folder}/" if folder else ""
+        rows = [
+            row for row, difference in enumerate(self._differences)
+            if self._ignored[row] != ignored and (not prefix or in_folder(difference, prefix))
+        ]
+        return self.set_rows_ignored(rows, ignored)
+
+    def restore_all_ignored(self) -> int:
+        if not self._editable or not any(self._ignored):
+            return 0
+        return self.set_rows_ignored(range(len(self._differences)), False)
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self._differences)
@@ -284,12 +358,14 @@ class DifferenceModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.DisplayRole:
                 if section == _ACTION_COLUMN and self._results:
                     return "执行结果"
+                if section == IGNORE_COLUMN:
+                    return self.ignore_header
                 if section in (1, 2):
                     folder = self.folder_headers[section - 1]
                     return f"同步前 · {folder}" if self._results else folder
                 return _HEADERS[section]
             if role == Qt.ItemDataRole.TextAlignmentRole:
-                if section == INCLUDE_COLUMN:
+                if section in (INCLUDE_COLUMN, IGNORE_COLUMN):
                     return Qt.AlignmentFlag.AlignCenter
                 return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         return super().headerData(section, orientation, role)
@@ -304,11 +380,15 @@ class DifferenceModel(QAbstractTableModel):
         if role == _DIFFERENCE_ROLE:
             return difference
         if role == _INCLUDED_ROLE:
-            return self._included[row]
+            return self._included[row] and not self._ignored[row]
         if role == _PENDING_ROLE:
-            return self._actions[row] is None and not self._results
+            return self._actions[row] is None and not self._results and not self._ignored[row]
         if role == _RELOCATED_ROLE:
             return difference.is_relocated
+        if role == _IGNORED_ROLE:
+            return self._ignored[row]
+        if role == _EDITABLE_ROLE:
+            return self._editable and not self._results
 
         display = self._rows[row]
         column = index.column()
@@ -363,9 +443,21 @@ class DifferenceModel(QAbstractTableModel):
                     if result.outcome == Outcome.COPIED:
                         backup = " · 目标旧版已备份" if difference.left and difference.right else ""
                         return f"已同步（{_action_label(difference, action)}）{backup}"
+                    if self._ignored[row]:
+                        return "已设为本次忽略，本次已跳过。"
                     return "未选择处理方式，本次已跳过。" if chosen is None else "未勾选同步，本次已跳过。"
                 if role == SORT_ROLE:
                     return _OUTCOME_ORDER[result.outcome]
+                return None
+            if self._ignored[row]:
+                if role == Qt.ItemDataRole.EditRole:
+                    return Action.SKIP.value
+                if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.AccessibleTextRole):
+                    return "本次忽略"
+                if role == Qt.ItemDataRole.ToolTipRole:
+                    return "已从本次决策列表隐藏，同步时自动跳过；点击「恢复」可重新纳入计划。"
+                if role == SORT_ROLE:
+                    return _ACTION_ORDER[Action.SKIP]
                 return None
             if role == Qt.ItemDataRole.EditRole:
                 return action.value
@@ -376,20 +468,31 @@ class DifferenceModel(QAbstractTableModel):
             if role == SORT_ROLE:
                 return _ACTION_ORDER[action]
         elif column == INCLUDE_COLUMN:
-            included = self._included[row]
+            included = self._included[row] and not self._ignored[row]
             if role == Qt.ItemDataRole.CheckStateRole:
                 return Qt.CheckState.Checked if included else Qt.CheckState.Unchecked
             if role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole):
+                if self._ignored[row]:
+                    return "已本次忽略，恢复后可重新勾选"
                 if self.needs_decision(row):
                     return "点击选择处理方向并勾选"
                 return "已勾选同步" if included else "已取消勾选，本次跳过"
             if role == SORT_ROLE:
                 return int(included)
+        elif column == IGNORE_COLUMN:
+            if role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole):
+                return (
+                    "恢复此项到主差异列表"
+                    if self._ignored[row]
+                    else "本次忽略此项（同步时跳过，可在「本次忽略」标签页随时恢复）"
+                )
+            if role == SORT_ROLE:
+                return int(self._ignored[row])
         return None
 
     def flags(self, index):
         flags = super().flags(index)
-        if not index.isValid() or not self._editable:
+        if not index.isValid() or not self._editable or self._ignored[index.row()]:
             return flags
         difference = self._differences[index.row()]
         if index.column() == _ACTION_COLUMN and difference.left is not None and difference.right is not None:
@@ -412,7 +515,13 @@ class DifferenceModel(QAbstractTableModel):
 
     def set_action(self, row, action):
         difference = self.difference_at(row)
-        if not self._editable or difference is None or not isinstance(action, Action) or action not in difference.allowed_actions:
+        if (
+            not self._editable
+            or difference is None
+            or self._ignored[row]
+            or not isinstance(action, Action)
+            or action not in difference.allowed_actions
+        ):
             return False
         if action == Action.SKIP:
             return self.set_included(row, False)
@@ -424,7 +533,12 @@ class DifferenceModel(QAbstractTableModel):
         return True
 
     def set_included(self, row, included):
-        if not self._editable or self.difference_at(row) is None or (included and self.needs_decision(row)):
+        if (
+            not self._editable
+            or self.difference_at(row) is None
+            or self._ignored[row]
+            or (included and self.needs_decision(row))
+        ):
             return False
         if self._included[row] != included:
             self._included[row] = included
@@ -433,7 +547,11 @@ class DifferenceModel(QAbstractTableModel):
 
     def folder_check_counts(self):
         groups = {}
-        for difference, action, included in zip(self._differences, self._actions, self._included):
+        for difference, action, included, ignored in zip(
+            self._differences, self._actions, self._included, self._ignored
+        ):
+            if ignored:
+                continue
             if action is not None:
                 parents = tuple(key.rpartition("/")[0] for key, _ in difference_paths(difference))
                 checked, ready = groups.get(parents, (0, 0))
@@ -450,11 +568,16 @@ class DifferenceModel(QAbstractTableModel):
         if not self._editable:
             return
         prefix = f"{folder}/" if folder else ""
-        rows = [row for row, difference in enumerate(self._differences) if in_folder(difference, prefix)]
+        rows = [
+            row for row, difference in enumerate(self._differences)
+            if not self._ignored[row] and in_folder(difference, prefix)
+        ]
         self.set_rows_included(rows, included)
 
-    def _emit_changes(self, first, last):
-        self.dataChanged.emit(self.index(first, 0), self.index(last, INCLUDE_COLUMN))
+    def _emit_changes(self, first, last, *, ignored_updated: bool = False):
+        self.dataChanged.emit(self.index(first, 0), self.index(last, IGNORE_COLUMN))
+        if ignored_updated:
+            self.ignored_changed.emit()
         self.actions_changed.emit()
 
     def skip_all(self):
@@ -465,15 +588,23 @@ class DifferenceModel(QAbstractTableModel):
     def reset_actions(self):
         if not self._editable or not self._differences:
             return
+        had_ignored = any(self._ignored)
         self._actions = [_default_action(difference) for difference in self._differences]
         self._included = [action is not None for action in self._actions]
-        self._emit_changes(0, len(self._actions) - 1)
+        self._ignored = [False] * len(self._differences)
+        self._pre_ignore_included = list(self._included)
+        self._emit_changes(0, len(self._actions) - 1, ignored_updated=had_ignored)
 
     def set_editable(self, editable):
         if self._editable != editable:
             self._editable = editable
             if self._differences:
-                self.dataChanged.emit(self.index(0, 0), self.index(len(self._differences) - 1, INCLUDE_COLUMN))
+                self.dataChanged.emit(self.index(0, 0), self.index(len(self._differences) - 1, IGNORE_COLUMN))
+
+    def set_ignore_header(self, text: str):
+        if self.ignore_header != text:
+            self.ignore_header = text
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, IGNORE_COLUMN, IGNORE_COLUMN)
 
 
 class SideHeaderView(QHeaderView):
@@ -529,14 +660,16 @@ class SideHeaderView(QHeaderView):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self.logicalIndexAt(event.position().toPoint()) == INCLUDE_COLUMN:
+        section = self.logicalIndexAt(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and section in (INCLUDE_COLUMN, IGNORE_COLUMN):
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self.logicalIndexAt(event.position().toPoint()) == INCLUDE_COLUMN:
-            if self._check_enabled:
+        section = self.logicalIndexAt(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and section in (INCLUDE_COLUMN, IGNORE_COLUMN):
+            if section == INCLUDE_COLUMN and self._check_enabled:
                 self.toggle_visible_requested.emit()
             event.accept()
             return
@@ -544,7 +677,7 @@ class SideHeaderView(QHeaderView):
 
     def paintSection(self, painter, rect, logical_index):
         painter.save()
-        hovered = logical_index == self._hovered_section
+        hovered = logical_index == self._hovered_section and logical_index != IGNORE_COLUMN
         painter.fillRect(rect, QColor(T.BG_HOVER if hovered else T.BG_SUBTLE))
         painter.fillRect(QRect(rect.left(), rect.bottom(), rect.width(), 1), QColor(T.BORDER_SUBTLE))
 
@@ -562,6 +695,12 @@ class SideHeaderView(QHeaderView):
         font.setPixelSize(12)
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
+
+        if logical_index == IGNORE_COLUMN:
+            painter.setPen(QColor(T.MUTED))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+            painter.restore()
+            return
 
         is_sorted = self.isSortIndicatorShown() and self.sortIndicatorSection() == logical_index
         sort_space = 18 if is_sorted else 0
@@ -588,9 +727,10 @@ class SideHeaderView(QHeaderView):
 
 
 class DiffTableView(QTableView):
-    """Table view with smooth full-row hover highlights, multi-select Space toggle, and context menu."""
+    """Table view with smooth full-row hover highlights, multi-select Space toggle, and quick ignore."""
 
     space_toggle_requested = Signal()
+    quick_ignore_requested = Signal(QModelIndex)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -602,7 +742,9 @@ class DiffTableView(QTableView):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             selected = self.selectionModel().selectedRows() if self.selectionModel() is not None else []
-            if len(selected) > 1 or (len(selected) == 1 and self.currentIndex().column() not in (_ACTION_COLUMN, INCLUDE_COLUMN)):
+            if len(selected) > 1 or (
+                len(selected) == 1 and self.currentIndex().column() not in (_ACTION_COLUMN, INCLUDE_COLUMN, IGNORE_COLUMN)
+            ):
                 self.space_toggle_requested.emit()
                 event.accept()
                 return
@@ -615,9 +757,11 @@ class DiffTableView(QTableView):
             self.viewport().update(0, top, self.viewport().width(), height + 1)
 
     def mouseMoveEvent(self, event):
-        index = self.indexAt(event.position().toPoint())
+        pos = event.position().toPoint()
+        index = self.indexAt(pos)
         new_row = index.row() if index.isValid() else -1
         new_col = index.column() if index.isValid() else -1
+
         if new_row != self.hovered_row or new_col != self.hovered_col:
             old_row = self.hovered_row
             self.hovered_row, self.hovered_col = new_row, new_col
@@ -634,6 +778,8 @@ class DiffTableView(QTableView):
             ):
                 interactive = True
             elif new_col == _ACTION_COLUMN and bool(flags & Qt.ItemFlag.ItemIsEditable):
+                interactive = True
+            elif new_col == IGNORE_COLUMN and bool(index.data(_EDITABLE_ROLE)):
                 interactive = True
         self.viewport().setCursor(
             Qt.CursorShape.PointingHandCursor if interactive else Qt.CursorShape.ArrowCursor
@@ -668,22 +814,55 @@ def _paint_background(painter, option, index):
     hovered = _row_hovered(option, index)
     pending = bool(index.data(_PENDING_ROLE))
 
-    if selected:
-        bg = T.SELECTION_BG
-    elif hovered:
-        bg = T.BG_HOVER if T.is_dark else T.BG_SUBTLE
-    elif pending:
-        bg = T.AMBER_ROW_TINT
-    else:
-        bg = T.BG_SURFACE
+    # Always preserve the row's own semantic base tint (e.g. warm amber for pending rows).
+    base_bg = T.AMBER_ROW_TINT if pending else T.BG_SURFACE
+    painter.fillRect(option.rect, QColor(base_bg))
 
-    painter.fillRect(option.rect, QColor(bg))
+    if selected:
+        if pending:
+            overlay = QColor(245, 158, 11, 34) if T.is_dark else QColor(217, 119, 6, 26)
+        else:
+            overlay = QColor(226, 232, 240, 28) if T.is_dark else QColor(15, 23, 42, 16)
+        painter.fillRect(option.rect, overlay)
+    elif hovered:
+        if pending:
+            overlay = QColor(245, 158, 11, 16) if T.is_dark else QColor(217, 119, 6, 12)
+            painter.fillRect(option.rect, overlay)
+        else:
+            painter.fillRect(option.rect, QColor(T.BG_HOVER if T.is_dark else T.BG_SUBTLE))
+
     painter.fillRect(
         QRect(option.rect.left(), option.rect.bottom(), option.rect.width(), 1),
         QColor(T.DIVIDER),
     )
-    if selected and option.rect.left() == 0:
-        painter.fillRect(QRect(0, option.rect.top(), 3, option.rect.height()), QColor(T.ACCENT))
+
+    if selected:
+        widget = option.widget
+        sel_model = widget.selectionModel() if isinstance(widget, QTableView) else None
+        row = index.row()
+        parent = index.parent()
+        prev_selected = bool(sel_model is not None and row > 0 and sel_model.isRowSelected(row - 1, parent))
+        next_selected = bool(
+            sel_model is not None
+            and index.model() is not None
+            and row + 1 < index.model().rowCount(parent)
+            and sel_model.isRowSelected(row + 1, parent)
+        )
+        if pending:
+            bar_color = QColor(T.AMBER)
+            ring_color = QColor(245, 158, 11, 195) if T.is_dark else QColor(217, 119, 6, 175)
+        else:
+            bar_color = QColor("#E2E8F0") if T.is_dark else QColor("#334155")
+            ring_color = QColor(226, 232, 240, 155) if T.is_dark else QColor(51, 65, 85, 135)
+
+        if not prev_selected:
+            painter.fillRect(QRect(option.rect.left(), option.rect.top(), option.rect.width(), 2), ring_color)
+        if not next_selected:
+            painter.fillRect(QRect(option.rect.left(), option.rect.bottom() - 1, option.rect.width(), 2), ring_color)
+        if option.rect.left() == 0:
+            painter.fillRect(QRect(0, option.rect.top(), 4, option.rect.height()), bar_color)
+        if isinstance(widget, QTableView) and option.rect.right() >= widget.viewport().width() - 2:
+            painter.fillRect(QRect(option.rect.right() - 1, option.rect.top(), 2, option.rect.height()), ring_color)
 
 
 def _draw_text(painter, box, text, font, color, elide=Qt.TextElideMode.ElideRight):
@@ -1003,3 +1182,60 @@ class ActionDelegate(QStyledItemDelegate):
         anchor = option.widget.viewport().mapToGlobal(pill.bottomLeft() + QPoint(0, 4))
         _open_action_menu(option.widget, anchor, model, index)
         return True
+
+
+class IgnoreActionDelegate(QStyledItemDelegate):
+    """Dedicated rightmost column for one-click session ignore / restore."""
+
+    def paint(self, painter, option, index):
+        painter.save()
+        _paint_background(painter, option, index)
+
+        if not bool(index.data(_EDITABLE_ROLE)):
+            painter.restore()
+            return
+
+        ignored = bool(index.data(_IGNORED_ROLE))
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        cell_hover = _cell_hovered(option, index)
+        row_hover = _row_hovered(option, index)
+
+        btn_rect = QRect(option.rect.center().x() - 14, option.rect.center().y() - 14, 28, 28)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if cell_hover:
+            bg_color = T.ACCENT_SOFT_HOVER if ignored else T.BG_TRACK
+            bd_color = T.ACCENT_SOFT_BORDER_HOVER if ignored else T.BORDER_STRONG
+            fg_color = T.ACCENT_TEXT if ignored else T.INK
+            painter.setPen(QPen(QColor(bd_color), 1.0))
+            painter.setBrush(QColor(bg_color))
+            painter.drawRoundedRect(QRectF(btn_rect).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
+        elif ignored or row_hover or selected:
+            fg_color = T.ACCENT_TEXT if ignored else T.INK_SECONDARY
+            if ignored:
+                painter.setPen(QPen(QColor(T.ACCENT_SOFT_BORDER), 1.0))
+                painter.setBrush(QColor(T.ACCENT_SOFT))
+                painter.drawRoundedRect(QRectF(btn_rect).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
+        else:
+            fg_color = T.SUBTLE_TEXT
+
+        icon = interface_icon("restore" if ignored else "eye_off", 15, fg_color)
+        pix = icon.pixmap(QSize(15, 15), 2.0)
+        painter.drawPixmap(
+            btn_rect.x() + (btn_rect.width() - 15) // 2,
+            btn_rect.y() + (btn_rect.height() - 15) // 2,
+            15, 15, pix,
+        )
+        painter.restore()
+
+    def editorEvent(self, event, model, option, index):
+        if (
+            index.isValid()
+            and bool(index.data(_EDITABLE_ROLE))
+            and event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+            and option.rect.contains(event.position().toPoint())
+        ):
+            if isinstance(option.widget, DiffTableView):
+                option.widget.quick_ignore_requested.emit(index)
+                return True
+        return False

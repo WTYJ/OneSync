@@ -69,6 +69,146 @@ class SyncQtTests(unittest.TestCase):
             popup.assert_called_once()
             self.assertNotEqual(threads, [get_ident()])
 
+    def test_session_ignore_hides_selected_items_and_folders_with_restore_and_skip_on_sync(self):
+        from PySide6.QtCore import QItemSelectionModel
+        import sync_qt
+
+        left, right, backup = self.base / "left", self.base / "right", self.base / "backups"
+        (left / "sub").mkdir(parents=True)
+        right.mkdir()
+        (left / "keep.txt").write_bytes(b"keep-data")
+        (left / "skip-me.txt").write_bytes(b"skip-data")
+        (left / "sub/nested.txt").write_bytes(b"nested-data")
+        # Close mtime conflict -> pending decision item
+        (left / "conflict.txt").write_bytes(b"left-version")
+        (right / "conflict.txt").write_bytes(b"right-version")
+        same_ts = 1_700_000_000
+        os.utime(left / "conflict.txt", (same_ts, same_ts))
+        os.utime(right / "conflict.txt", (same_ts, same_ts))
+
+        plan = scan(left, right, backup_dir=backup)
+        window = sync_qt.SyncWindow(backup_dir=backup)
+        self.addCleanup(window.close)
+        window.show()
+        window._show_plan(plan)
+        QApplication.processEvents()
+
+        self.assertEqual(window.proxy.rowCount(), 4)
+        self.assertFalse(window.filter_buttons["ignored"].isVisible())
+        self.assertTrue(window.session_ignore_button.isVisible())
+        self.assertFalse(window.restore_ignored_button.isVisible())
+        self.assertEqual(window.model.counts()[3], 1)  # 1 unresolved conflict
+
+        # Verify FilterTab is vertically centered inside filterTrack (no QSS min-height > fixedHeight conflict).
+        all_chip = window.filter_buttons["all"]
+        track = all_chip.parentWidget()
+        self.assertEqual(all_chip.y(), track.height() - (all_chip.y() + all_chip.height()))
+        self.assertEqual(all_chip.height(), 30)
+
+        # Select both `skip-me.txt` and `conflict.txt` in the proxy view, then click session ignore.
+        sel = window.table.selectionModel()
+        sel.clearSelection()
+        target_names = {"skip-me.txt", "conflict.txt"}
+        for pr in range(window.proxy.rowCount()):
+            src_row = window.proxy.mapToSource(window.proxy.index(pr, 0)).row()
+            if window.model.difference_at(src_row).relative_path in target_names:
+                sel.select(
+                    window.proxy.index(pr, 0),
+                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                )
+        QApplication.processEvents()
+        self.assertEqual(window.session_ignore_button.text(), "本次忽略 (2)")
+
+        window.session_ignore_button.click()
+        QApplication.processEvents()
+        self.assertEqual(window.proxy.rowCount(), 2)
+        self.assertEqual(window.model.ignored_count(), 2)
+        self.assertEqual(window.model.counts()[3], 0)  # unresolved conflict no longer clutters pending count
+        self.assertTrue(window.filter_buttons["ignored"].isVisible())
+        self.assertEqual(window.model.actions()["skip-me.txt"], Action.SKIP)
+        self.assertEqual(window.model.actions()["conflict.txt"], Action.SKIP)
+
+        # Ignore an entire folder ("sub").
+        self.assertIn("sub", window.folder_tree.items_by_key)
+        window.model.set_folder_ignored("sub", True)
+        QApplication.processEvents()
+        self.assertEqual(window.proxy.rowCount(), 1)
+        self.assertNotIn("sub", window.folder_tree.items_by_key)
+        self.assertEqual(window.model.ignored_count(), 3)
+
+        # Switch to "本次忽略" tab: all 3 ignored rows appear as read-only "本次忽略".
+        window.filter_buttons["ignored"].click()
+        QApplication.processEvents()
+        self.assertEqual(window.proxy.rowCount(), 3)
+        self.assertTrue(window.restore_ignored_button.isVisible())
+        self.assertEqual(window.session_ignore_button.text(), "恢复此项")
+        action_idx = window.proxy.index(0, 3)
+        self.assertEqual(action_idx.data(Qt.ItemDataRole.DisplayRole), "本次忽略")
+        self.assertFalse(bool(action_idx.flags() & Qt.ItemFlag.ItemIsEditable))
+
+        # Inline quick-action icon restores 1 item directly, staying on ignored tab with 2 remaining.
+        window.table.quick_ignore_requested.emit(action_idx)
+        QApplication.processEvents()
+        self.assertEqual(window.model.ignored_count(), 2)
+        self.assertEqual(window.proxy.rowCount(), 2)
+
+        # Restore all -> automatically returns to "all" tab and hides "本次忽略" chip.
+        window.restore_ignored_button.click()
+        QApplication.processEvents()
+        self.assertEqual(window.model.ignored_count(), 0)
+        self.assertEqual(window.proxy.category, "all")
+        self.assertFalse(window.filter_buttons["ignored"].isVisible())
+        self.assertEqual(window.proxy.rowCount(), 4)
+
+        # Selecting the conflict row surfaces contextual side buttons in the bottom detail bar.
+        conflict_pr = next(
+            pr for pr in range(window.proxy.rowCount())
+            if window.model.difference_at(window.proxy.mapToSource(window.proxy.index(pr, 0)).row()).relative_path == "conflict.txt"
+        )
+        window.table.selectRow(conflict_pr)
+        QApplication.processEvents()
+        self.assertTrue(window.ctx_use_left_button.isVisible())
+        self.assertTrue(window.ctx_use_right_button.isVisible())
+        row_menu = window._build_table_context_menu([window.proxy.mapToSource(window.proxy.index(conflict_pr, 0)).row()])
+        self.assertIsNotNone(row_menu)
+        self.assertTrue(any("采用" in act.text() and "①" in act.text() for act in row_menu.actions()))
+        row_menu.deleteLater()
+        folder_menu = window._build_folder_context_menu("sub")
+        self.assertIsNotNone(folder_menu)
+        self.assertTrue(any("本次忽略此目录" in act.text() for act in folder_menu.actions()))
+        folder_menu.deleteLater()
+        window.ctx_use_left_button.click()
+        QApplication.processEvents()
+        self.assertEqual(window.model.actions()["conflict.txt"], Action.LEFT_TO_RIGHT)
+
+        # Ignore ALL items -> empty state points user directly to "查看本次忽略".
+        window.model.set_folder_ignored("", True)
+        QApplication.processEvents()
+        self.assertEqual(window.proxy.rowCount(), 0)
+        self.assertEqual(window.empty_title.text(), "当前差异均已本次忽略")
+        self.assertEqual(window.clear_filters_button.text(), "查看本次忽略")
+        window.clear_filters_button.click()
+        QApplication.processEvents()
+        self.assertEqual(window.proxy.category, "ignored")
+        self.assertEqual(window.proxy.rowCount(), 4)
+
+        # Restore all, ignore only `skip-me.txt`, then apply sync -> `skip-me.txt` stays skipped and uncopied.
+        window.restore_ignored_button.click()
+        QApplication.processEvents()
+        skip_row = next(
+            r for r in range(window.model.rowCount())
+            if window.model.difference_at(r).relative_path == "skip-me.txt"
+        )
+        window.model.set_rows_ignored([skip_row], True)
+        QApplication.processEvents()
+        result = apply_sync(plan, window.model.actions(), backup)
+        window._sync_finished(result)
+        QApplication.processEvents()
+        self.assertTrue((right / "keep.txt").is_file())
+        self.assertFalse((right / "skip-me.txt").exists())
+        self.assertEqual(window.proxy.rowCount(), 4)  # full audit table restored after sync
+        self.assertIn("已设为本次忽略", window.model.index(skip_row, 3).data(Qt.ItemDataRole.ToolTipRole))
+
     def test_preview_filters_scoped_selection_and_sync_results(self):
         import sync_qt
 
