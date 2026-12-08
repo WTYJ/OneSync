@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 from app_runtime import LOG_DIR, LOG_FILE
 from app_updater import format_size, reveal_in_file_manager
 from qt_style import IGNORE_PRESETS, RoundedDialog, T, interface_icon, repolish
-from sync_versions import BackupEntry, list_backup_entries, open_local_folder, open_versions_folder, restore_backup_entry
+from sync_versions import BackupEntry, list_backup_entries, open_local_folder, open_versions_folder
 
 
 def label(text="", role=""):
@@ -398,12 +398,14 @@ class VersionsDialog(RoundedDialog):
     """Backup manager listing backed-up files with one-click verified restore and trash cleanup."""
 
     def __init__(
-        self, parent, *, backup_dir: Path, preview: bool, on_request_cleanup: Callable[["VersionsDialog"], None]
+        self, parent, *, backup_dir: Path, preview: bool, on_request_cleanup: Callable[["VersionsDialog"], None],
+        on_restore: Callable[[BackupEntry], None],
     ):
         super().__init__(parent, "文件备份")
         self.resize(680, 430)
         self._backup_dir = Path(backup_dir)
         self._preview = preview
+        self._on_restore = on_restore
         self._entries: tuple[BackupEntry, ...] = ()
 
         hint = label(
@@ -435,6 +437,7 @@ class VersionsDialog(RoundedDialog):
 
         self.empty_label = label("当前暂无旧版本备份记录。", "quiet")
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
         self.body.addWidget(self.empty_label)
 
         controls = QHBoxLayout()
@@ -459,9 +462,10 @@ class VersionsDialog(RoundedDialog):
         self.reload_entries()
 
     def reload_entries(self) -> None:
-        self._entries = list_backup_entries(self._backup_dir)
+        warnings = []
+        self._entries = list_backup_entries(self._backup_dir, warnings=warnings)
         self.tree.clear()
-        side_names = {"left": "文件夹 ①", "right": "文件夹 ②"}
+        side_names = {"left": "文件夹 ①", "right": "文件夹 ②", "restored": "还原前归档"}
         for idx, entry in enumerate(self._entries):
             side_label = side_names.get(entry.side, entry.side)
             item = QTreeWidgetItem((
@@ -476,7 +480,15 @@ class VersionsDialog(RoundedDialog):
             self.tree.addTopLevelItem(item)
         has_items = bool(self._entries)
         self.tree.setVisible(has_items)
-        self.empty_label.setVisible(not has_items)
+        if warnings:
+            prefix = "" if has_items else "当前暂无可用旧版本备份记录。"
+            self.empty_label.setText(f"{prefix}已跳过 {len(warnings)} 条异常记录（{warnings[0]}）")
+            self.empty_label.setAlignment(Qt.AlignmentFlag.AlignLeft if has_items else Qt.AlignmentFlag.AlignCenter)
+        else:
+            self.empty_label.setText("当前暂无旧版本备份记录。")
+            self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setToolTip("\n".join(warnings))
+        self.empty_label.setVisible(bool(warnings) or not has_items)
         if has_items:
             self.tree.setCurrentItem(self.tree.topLevelItem(0))
         self._sync_buttons()
@@ -521,14 +533,9 @@ class VersionsDialog(RoundedDialog):
             confirm="确认还原",
         ):
             return
-        try:
-            archived = restore_backup_entry(entry, versions_dir=self._backup_dir)
-        except Exception as error:
-            show_report_dialog(self, "还原失败", (str(error),))
-            return
-        self.reload_entries()
-        extra = f"\n原路径被替换前的版本已另存备份：{archived.name}" if archived else ""
-        show_message_dialog(self, "还原完成", f"已还原至：{entry.source_path}{extra}")
+        self.accept()
+        self._on_restore(entry)
+
 
 
 class IgnoreRulesDialog(RoundedDialog):

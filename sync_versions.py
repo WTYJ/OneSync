@@ -3,19 +3,16 @@
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
-from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
 from typing import Optional
-import uuid
 from uuid import UUID
+
+from sync_engine import valid_archive_path, restore_archived_file
 
 from app_runtime import APP_DATA_DIR, PACKAGED_RUN
 
@@ -110,15 +107,7 @@ def open_versions_folder(versions_dir: Path = VERSIONS_DIR) -> None:
     open_local_folder(target)
 
 
-def _sha256_path(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def list_backup_entries(versions_dir: Path = VERSIONS_DIR) -> tuple[BackupEntry, ...]:
+def list_backup_entries(versions_dir: Path = VERSIONS_DIR, *, warnings: Optional[list[str]] = None) -> tuple[BackupEntry, ...]:
     """Return all valid backed-up files recorded across `run-*` batches (newest first)."""
     target = Path(versions_dir)
     try:
@@ -151,14 +140,18 @@ def list_backup_entries(versions_dir: Path = VERSIONS_DIR) -> tuple[BackupEntry,
             continue
 
         created_at = ""
-        for raw in lines:
+        for number, raw in enumerate(lines, 1):
             if not raw.strip():
                 continue
             try:
                 record = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
+                if warnings is not None:
+                    warnings.append(f"{batch.name} 第 {number} 行格式错误")
                 continue
             if not isinstance(record, dict):
+                if warnings is not None:
+                    warnings.append(f"{batch.name} 第 {number} 行缺少记录字段")
                 continue
             rec_type = record.get("type")
             if rec_type == "run":
@@ -167,24 +160,31 @@ def list_backup_entries(versions_dir: Path = VERSIONS_DIR) -> tuple[BackupEntry,
                 continue
             if rec_type != "file":
                 continue
-            backup_rel = str(record.get("backup_path") or "")
-            rel_path = str(record.get("relative_path") or "")
-            src_raw = str(record.get("source_path") or "")
-            side = str(record.get("side") or "")
-            if not backup_rel or not rel_path or not src_raw:
-                continue
-            candidate = (batch / backup_rel).resolve()
-            if not candidate.is_relative_to(resolved_batch):
-                continue
+            backup_rel = record.get("backup_path")
+            rel_path = record.get("relative_path")
+            src_raw = record.get("source_path")
+            side = record.get("side")
             try:
+                if (not valid_archive_path(side, rel_path) or backup_rel != f"{side}/{rel_path}"
+                        or not isinstance(src_raw, str) or ".." in Path(src_raw).parts
+                        or not Path(src_raw).is_absolute() or "\x00" in src_raw):
+                    raise ValueError("路径无效")
+                candidate = batch / backup_rel
+                if candidate.resolve() != resolved_batch / backup_rel:
+                    raise ValueError("备份路径含链接")
                 f_info = candidate.lstat()
-            except OSError:
+                if _is_link(f_info) or not stat.S_ISREG(f_info.st_mode):
+                    raise ValueError("备份不是普通文件")
+                size = record.get("size", f_info.st_size)
+                modified_ns = record.get("modified_ns", f_info.st_mtime_ns)
+                sha256 = record.get("sha256")
+                if (type(size) is not int or not 0 <= size <= 2**63 - 1 or type(modified_ns) is not int
+                        or not isinstance(sha256, str) or len(sha256) != 64 or len(bytes.fromhex(sha256)) != 32):
+                    raise ValueError("文件属性或校验值无效")
+            except (ValueError, OSError, RuntimeError) as error:
+                if warnings is not None:
+                    warnings.append(f"{batch.name} 第 {number} 行：{error}")
                 continue
-            if _is_link(f_info) or not stat.S_ISREG(f_info.st_mode):
-                continue
-            size = int(record.get("size", f_info.st_size))
-            modified_ns = int(record.get("modified_ns", f_info.st_mtime_ns))
-            sha256 = str(record.get("sha256") or "").lower()
             items.append(
                 BackupEntry(
                     batch_name=batch.name,
@@ -203,95 +203,15 @@ def list_backup_entries(versions_dir: Path = VERSIONS_DIR) -> tuple[BackupEntry,
     return tuple(items)
 
 
-def _archive_replaced_file(existing: Path, entry: BackupEntry, versions_dir: Path) -> Path:
-    """Save the current file at `existing` into a new backup batch before restoring over it."""
-    versions_dir.mkdir(parents=True, exist_ok=True)
-    _check_directory(versions_dir)
-    now = datetime.now(timezone.utc)
-    stamp = now.strftime("%Y%m%dT%H%M%S%fZ")
-    run_dir = versions_dir / f"run-{stamp}-{uuid.uuid4().hex}"
-    side = entry.side if entry.side in ("left", "right") else "restored"
-    saved_path = run_dir / side / entry.relative_path
-    saved_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(existing, saved_path)
-    info = existing.lstat()
-    digest = _sha256_path(saved_path)
-    manifest = run_dir / _MANIFEST
-    header = {
-        "type": "run",
-        "version": 1,
-        "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "left_root": str(existing.parent),
-        "right_root": str(existing.parent),
-    }
-    record = {
-        "type": "file",
-        "side": side,
-        "relative_path": entry.relative_path,
-        "source_path": str(existing),
-        "backup_path": f"{side}/{entry.relative_path}",
-        "size": info.st_size,
-        "modified_ns": info.st_mtime_ns,
-        "sha256": digest,
-    }
-    manifest.write_text(
-        json.dumps(header, ensure_ascii=False) + "\n" + json.dumps(record, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    (run_dir / ".complete").write_bytes(b"")
-    return saved_path
-
-
 def restore_backup_entry(
     entry: BackupEntry, target_path: Optional[Path] = None, *, versions_dir: Optional[Path] = None
 ) -> Optional[Path]:
-    """Verify `entry` by SHA-256 and atomically restore it, archiving any differing file at target."""
-    src_info = entry.backup_file.lstat()
-    if _is_link(src_info) or not stat.S_ISREG(src_info.st_mode):
-        raise OSError(f"备份文件不可用或是链接：{entry.backup_file}")
-    actual_sha = _sha256_path(entry.backup_file)
-    if entry.sha256 and actual_sha != entry.sha256.lower():
-        raise ValueError(f"备份文件 SHA-256 校验不匹配，已中止还原：{entry.backup_file}")
-
     destination = Path(target_path) if target_path is not None else entry.source_path
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    _check_directory(destination.parent)
-
-    archived_current: Optional[Path] = None
-    try:
-        dst_info = destination.lstat()
-    except FileNotFoundError:
-        dst_info = None
-
-    if dst_info is not None:
-        if _is_link(dst_info) or not stat.S_ISREG(dst_info.st_mode):
-            raise OSError(f"目标路径是文件夹或符号链接，无法覆盖：{destination}")
-        if dst_info.st_size == src_info.st_size and _sha256_path(destination) == actual_sha:
-            os.utime(destination, ns=(entry.modified_ns, entry.modified_ns))
-            return None
-        backup_root = Path(versions_dir) if versions_dir is not None else entry.batch_dir.parent
-        archived_current = _archive_replaced_file(destination, entry, backup_root)
-
-    tmp_path = None
-    try:
-        with NamedTemporaryFile(prefix=".onesync-restore-", dir=destination.parent, delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-            with entry.backup_file.open("rb") as src_handle:
-                shutil.copyfileobj(src_handle, tmp, length=1024 * 1024)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.utime(tmp_path, ns=(entry.modified_ns, entry.modified_ns))
-        if _sha256_path(tmp_path) != actual_sha:
-            raise OSError("还原临时副本校验失败。")
-        os.replace(tmp_path, destination)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-    return archived_current
+    return restore_archived_file(
+        entry.batch_dir, entry.side, entry.relative_path, destination.absolute(),
+        Path(versions_dir) if versions_dir is not None else entry.batch_dir.parent,
+        bytes.fromhex(entry.sha256), entry.modified_ns,
+    )
 
 
 def move_versions_to_trash(versions_dir: Path = VERSIONS_DIR, *, owner_hwnd: int = 0) -> int:

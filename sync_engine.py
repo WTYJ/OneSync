@@ -1156,6 +1156,7 @@ def _write_copy(
     source: _PinnedFile, signature: _Signature, destination: _PinnedFile,
     descriptor: int, expected_digest: Optional[bytes] = None,
     *, sync_control: Optional[SyncControl] = None, allow_stop: bool = False,
+    modified_ns: Optional[int] = None,
 ) -> None:
     with os.fdopen(descriptor, "wb") as output:
         if sync_control is not None:
@@ -1165,7 +1166,7 @@ def _write_copy(
         if expected_digest is not None and digest != expected_digest:
             raise OSError(f"源文件内容已更改，请重新扫描（{source}）")
         output.flush()
-        destination.set_modified(output.fileno(), signature[3])
+        destination.set_modified(output.fileno(), signature[3] if modified_ns is None else modified_ns)
         os.fsync(output.fileno())
     if _read_file(destination, _signature(destination.lstat())) != digest:
         raise OSError(f"复制后的内容校验失败（{destination}）")
@@ -1325,10 +1326,13 @@ class _Transfer:
                 self.retain = False
             raise
 
-    def finish(self, target: Optional[FileSnapshot] = None) -> None:
+    def finish(self, target: Optional[FileSnapshot] = None, *, verify_contents: bool = False) -> None:
         _flush_directory(self.destination.folder, allow_unsupported=True)
         if target is not None:
-            _check_detached_stat(self.previous, target)
+            if verify_contents:
+                _verify_detached(self.previous, target)
+            else:
+                _check_detached_stat(self.previous, target)
             self.previous.unlink()
         self.retain = False
 
@@ -1475,6 +1479,66 @@ def _backup(
             "sha256": current._digest.hex(),
         },
     )
+
+
+def valid_archive_path(side: str, relative: str) -> bool:
+    return (side in ("left", "right", "restored") and isinstance(relative, str)
+            and all(part and part not in (".", "..") and not _path_problem(part)
+                    for part in relative.split("/")))
+
+
+def restore_archived_file(batch: Path, side: str, relative: str, destination: Path,
+                          versions_dir: Path, digest: bytes, modified_ns: int) -> Optional[Path]:
+    if not valid_archive_path(side, relative):
+        raise ValueError("备份清单包含无效的相对路径。")
+    parts = tuple(relative.split("/"))
+    batch, batch_id = _root(batch)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    parent, parent_id = _root(destination.parent)
+    with (_pinned_file(batch, batch_id, (side, *parts)) as source,
+          _pinned_file(parent, parent_id, (destination.name,)) as target,
+          _transfer(target) as transfer):
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            current = None
+        else:
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
+                raise OSError(f"目标路径是文件夹或符号链接，无法覆盖：{destination}")
+            signature = _signature(info)
+            current_digest = _read_file(target, signature)
+            current = FileSnapshot(info.st_size, info.st_mtime_ns, parts, current_digest, signature)
+
+        src_info = source.lstat()
+        if _is_link(src_info) or not stat.S_ISREG(src_info.st_mode):
+            raise OSError(f"备份文件不可用或是链接：{source}")
+        signature = _signature(src_info)
+        if _read_file(source, signature) != digest:
+            raise ValueError("备份文件 SHA-256 校验不匹配。")
+        if current and current._digest == digest and current.modified_ns == modified_ns:
+            return None
+        incoming = transfer.incoming
+        _write_copy(
+            source, signature, incoming, incoming.open_fd(_CREATE_FILE), digest,
+            modified_ns=modified_ns,
+        )
+
+        archived = None
+        if current and current._digest != digest:
+            # A restore to an alternate destination can have a different relative path.
+            if destination.parts[-len(parts):] != parts:
+                current = replace(current, _parts=(destination.name,))
+            origin = destination.parents[len(current._parts) - 1]
+            run = _new_run(versions_dir, origin, origin)
+            _backup(target, current, run, side)
+            with (run / ".complete").open("xb") as marker:
+                os.fsync(marker.fileno())
+            _flush_directory(run, allow_unsupported=True)
+            archived = run.joinpath(side, *current._parts)
+        target.folder.check()
+        transfer.publish(current)
+        transfer.finish(current, verify_contents=True)
+        return archived
 
 
 def _move_file(

@@ -1007,6 +1007,25 @@ class SyncEngineTests(unittest.TestCase):
         self.assertEqual(left.read_bytes(), b"CCCC")
         self.assertEqual(right.read_bytes(), b"AAAA")
 
+    def test_move_detects_concurrent_edit_after_publication(self):
+        self.write_file(self.left, "new/doc.txt", b"same", BASE_TIME_NS)
+        self.write_file(self.right, "old/doc.txt", b"same", BASE_TIME_NS)
+        plan = scan(self.left, self.right)
+        item, = plan.differences
+        commit = sync_engine._commit_new
+        destination = self.right / "new/doc.txt"
+
+        def publish_then_save(staged, target):
+            commit(staged, target)
+            if Path(str(target)) == destination.resolve():
+                destination.write_bytes(b"edited-after-publish")
+
+        with mock.patch.object(sync_engine, "_commit_new", side_effect=publish_then_save):
+            result = apply_sync(plan, {item.key: Action.ALIGN_RIGHT}, self.backup)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(result.errors)
+        self.assertEqual(destination.read_bytes(), b"edited-after-publish")
+
     def test_dot_underscore_user_directory_and_file_sync_while_appledouble_sidecars_are_skipped(self):
         self.write_file(self.left, "._drafts/report.txt", b"user-draft")
         self.write_file(self.left, "._notes.txt", b"ordinary-text-file-longer-than-26-bytes")

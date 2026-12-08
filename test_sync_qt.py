@@ -1,6 +1,8 @@
 """Headless unit tests for the Qt interface, models, and version backup helpers."""
 
 import os
+import json
+import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -33,6 +35,39 @@ class SyncQtTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         sync_qt.apply_theme(self.app, "light")
+
+    def test_restore_worker_keeps_ui_available_and_rejects_reentry(self):
+        from threading import Event, get_ident
+        from types import SimpleNamespace
+        from time import monotonic
+        import sync_qt
+
+        window = sync_qt.SyncWindow(backup_dir=self.base)
+        self.addCleanup(window.close)
+        entered, release = Event(), Event()
+        threads = []
+        def restore(*args, **kwargs):
+            threads.append(get_ident())
+            entered.set()
+            release.wait(3)
+        entry = SimpleNamespace(source_path=self.base / "doc")
+        with (mock.patch.object(sync_qt, "restore_backup_entry", side_effect=restore) as worker,
+              mock.patch.object(window, "_message") as popup):
+            try:
+                window._restore_backup(entry)
+                self.assertTrue(entered.wait(2))
+                self.app.processEvents()
+                self.assertFalse(window.versions_button.isEnabled())
+                window._restore_backup(entry)
+            finally:
+                release.set()
+            until = monotonic() + 3
+            while window.future is not None and monotonic() < until:
+                self.app.processEvents()
+            self.assertIsNone(window.future)
+            worker.assert_called_once()
+            popup.assert_called_once()
+            self.assertNotEqual(threads, [get_ident()])
 
     def test_preview_filters_scoped_selection_and_sync_results(self):
         import sync_qt
@@ -584,6 +619,88 @@ class SyncVersionsTests(unittest.TestCase):
             bad_entry = sync_versions.BackupEntry(**{**entries[0].__dict__, "sha256": "0" * 64})
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 sync_versions.restore_backup_entry(bad_entry, versions_dir=backup)
+
+    def test_restore_rejects_concurrent_edits_and_new_destinations(self):
+        import sync_engine
+        for already_exists in (True, False):
+            with self.subTest(existing=already_exists), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                batch = root / "backups/run-test"
+                archive = batch / "left/doc"
+                archive.parent.mkdir(parents=True)
+                archive.write_bytes(b"backup")
+                target = root / "doc"
+                if already_exists:
+                    target.write_bytes(b"original")
+                entry = sync_versions.BackupEntry(batch.name, batch, "", "left", "doc", target,
+                                                  archive, 6, archive.stat().st_mtime_ns,
+                                                  hashlib.sha256(b"backup").hexdigest(), True)
+                publish = sync_engine._Transfer.publish
+
+                def save_before_publish(transfer, snapshot=None):
+                    if Path(str(transfer.destination)) == target.resolve():
+                        target.write_bytes(b"concurrent save")
+                    return publish(transfer, snapshot)
+
+                with mock.patch.object(sync_engine._Transfer, "publish", save_before_publish):
+                    with self.assertRaises(OSError):
+                        sync_versions.restore_backup_entry(entry)
+                self.assertEqual(target.read_bytes(), b"concurrent save")
+                self.assertEqual(archive.read_bytes(), b"backup")
+
+    def test_restore_sets_manifest_mtime_in_single_pass_and_rejects_dir_or_link_target(self):
+        import sync_engine
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch = root / "backups/run-test"
+            archive = batch / "left/doc.txt"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"backup-body")
+            desired_mtime_ns = 1_700_000_000_000_000_000
+            sha = hashlib.sha256(b"backup-body").hexdigest()
+
+            target = root / "doc.txt"
+            entry = sync_versions.BackupEntry(
+                batch.name, batch, "", "left", "doc.txt", target, archive, 11, desired_mtime_ns, sha, True,
+            )
+            opened_flags = []
+            orig_open_fd = sync_engine._PinnedFile.open_fd
+
+            def spy_open_fd(pinned, flags, mode=0o600):
+                opened_flags.append(flags)
+                return orig_open_fd(pinned, flags, mode)
+
+            with mock.patch.object(sync_engine._PinnedFile, "open_fd", spy_open_fd):
+                sync_versions.restore_backup_entry(entry)
+            self.assertEqual(target.read_bytes(), b"backup-body")
+            self.assertEqual(target.stat().st_mtime_ns, desired_mtime_ns)
+            self.assertNotIn(os.O_RDWR, opened_flags)
+
+            dir_target = root / "occupied-dir"
+            dir_target.mkdir()
+            dir_entry = sync_versions.BackupEntry(
+                batch.name, batch, "", "left", "doc.txt", dir_target, archive, 11, desired_mtime_ns, sha, True,
+            )
+            with self.assertRaisesRegex(OSError, "文件夹或符号链接"):
+                sync_versions.restore_backup_entry(dir_entry)
+
+    def test_bad_manifest_rows_preserve_valid_records_and_identify_batch(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch = root / "run-example"
+            archive = batch / "right/doc"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"hello")
+            good = dict(type="file", side="right", backup_path="right/doc", relative_path="doc",
+                        source_path=str(root / "doc"), sha256=hashlib.sha256(b"hello").hexdigest())
+            records = [dict(good, size=None), dict(good, relative_path="../outside"),
+                       dict(good, backup_path="../outside"), good]
+            (batch / "清单.jsonl").write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+            warnings = []
+            entries = sync_versions.list_backup_entries(root, warnings=warnings)
+            self.assertEqual([entry.relative_path for entry in entries], ["doc"])
+            self.assertEqual(len(warnings), 3)
+            self.assertTrue(all(batch.name in message for message in warnings))
 
     def test_prune_old_logs_retains_latest_sessions_and_preserves_active_file(self):
         import app_runtime

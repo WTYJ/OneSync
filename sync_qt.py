@@ -48,7 +48,7 @@ from qt_style import (
 )
 from scan_progress import ScanControl, SyncControl
 from sync_engine import Action, Outcome, apply_sync, check_disk_space, scan
-from sync_versions import VERSIONS_DIR, move_versions_to_trash
+from sync_versions import VERSIONS_DIR, move_versions_to_trash, restore_backup_entry
 
 
 class WindowState(str, Enum):
@@ -57,6 +57,7 @@ class WindowState(str, Enum):
     REVIEWING = "reviewing"
     SYNCING = "syncing"
     CLEANING = "cleaning"
+    RESTORING = "restoring"
     COMPLETED = "completed"
 
 
@@ -2176,9 +2177,52 @@ class SyncWindow(QMainWindow):
             backup_dir=self.backup_dir,
             preview=self.preview,
             on_request_cleanup=self._confirm_cleanup,
+            on_restore=self._restore_backup,
         )
         dialog.exec()
         dialog.deleteLater()
+
+    def _restore_backup(self, entry):
+        if self.future is not None:
+            return
+        previous_state = self.window_state
+        backup_dir = self.backup_dir
+
+        def finished(archived):
+            self.window_state = previous_state
+            LOG.info(
+                "备份还原完成 · 目标 %s%s",
+                entry.source_path,
+                f" · 替换前归档 {archived}" if archived else "",
+            )
+            if self.plan is None:
+                self._set_status(
+                    "两个文件夹已就绪，点击下方按钮开始扫描差异。" if self._ready()
+                    else "分别选择文件夹 ① 和文件夹 ②，查看两边有哪些不同。"
+                )
+            elif not self.plan.differences or self.plan_applied:
+                self._set_status("备份还原完成。")
+            detail = f"已还原至 {entry.source_path}"
+            if archived:
+                detail += f"\n替换前的文件已归档到 {archived}"
+            if self.plan is not None and not self.plan_applied:
+                detail += "\n\n提示：若还原路径位于当前已扫描目录中，执行同步前请重新扫描。"
+            self._message(self, "还原完成", detail)
+
+        def failed(error):
+            self.window_state = previous_state
+            self._set_status("备份还原未完成。")
+            self._report("还原失败", (str(error),))
+
+        self.window_state = WindowState.RESTORING
+        self.progress.setRange(0, 0)
+        self._start_operation(
+            "还原",
+            "正在校验并还原备份…",
+            lambda: restore_backup_entry(entry, versions_dir=backup_dir),
+            finished,
+            failed,
+        )
 
     def _open_log(self):
         dialog = LogDialog(self, log_file=LOG_FILE, log_dir=LOG_DIR)
