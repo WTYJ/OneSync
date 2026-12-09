@@ -8,8 +8,9 @@ from PySide6.QtCore import (
     QAbstractTableModel, QEvent, QModelIndex, QPersistentModelIndex, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal,
 )
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableView, QToolTip
+from PySide6.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableView
 
+from app_runtime import format_size
 from qt_style import RoundedMenu, T, draw_chevron, draw_sync_checkbox, interface_icon
 from qt_folders import difference_paths, folder_lineage, in_folder
 from sync_engine import Action, Outcome
@@ -100,15 +101,6 @@ def _default_action(difference):
     return None if difference.suggested == Action.SKIP else difference.suggested
 
 
-def _format_size(size):
-    if size < 1024:
-        return f"{size:,} B"
-    for unit in ("KB", "MB", "GB", "TB", "PB", "EB"):
-        size /= 1024
-        if size < 1024 or unit == "EB":
-            return f"{size:.1f} {unit}"
-
-
 def _format_date(modified_ns, format_string):
     try:
         return datetime.fromtimestamp(modified_ns // 1_000_000_000).strftime(format_string)
@@ -122,7 +114,7 @@ def _build_row_display(difference) -> _RowDisplay:
         left_folder, _, left_name = difference.relative_path.rpartition("/")
         right_folder, _, right_name = difference.right_relative_path.rpartition("/")
         renamed = left_name != right_name
-        size_text = _format_size(left.size)
+        size_text = format_size(left.size)
         primary_name = f"① {left_name} ↔ ② {right_name}" if renamed else left_name
         subtitle = f"内容一致 · 文件名已变更 · {size_text}" if renamed else f"内容一致 · {size_text}"
         left_loc = (f"{left_folder}/{left_name}" if left_folder else left_name) if renamed else (f"{left_folder}/" if left_folder else "根目录")
@@ -142,9 +134,9 @@ def _build_row_display(difference) -> _RowDisplay:
         filename=filename,
         filename_cf=filename.casefold(),
         left_date=_format_date(left.modified_ns, "%Y-%m-%d %H:%M") if left else "缺少文件",
-        left_size=_format_size(left.size) if left else "",
+        left_size=format_size(left.size) if left else "",
         right_date=_format_date(right.modified_ns, "%Y-%m-%d %H:%M") if right else "缺少文件",
-        right_size=_format_size(right.size) if right else "",
+        right_size=format_size(right.size) if right else "",
     )
 
 
@@ -912,6 +904,23 @@ def _draw_text(painter, box, text, font, color, elide=Qt.TextElideMode.ElideRigh
     painter.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, clipped)
 
 
+def _draw_inline_pill(painter, x, y, text, base_font, bg, fg, max_right):
+    badge_font = QFont(base_font)
+    badge_font.setPixelSize(10)
+    badge_font.setWeight(QFont.Weight.DemiBold)
+    badge_w = QFontMetrics(badge_font).horizontalAdvance(text) + 10
+    if x + badge_w > max_right:
+        return
+    badge_rect = QRectF(x, y, badge_w, 15)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(bg))
+    painter.drawRoundedRect(badge_rect, 4, 4)
+    painter.setFont(badge_font)
+    painter.setPen(QColor(fg))
+    painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, text)
+
+
 def _draw_file_badge(painter, x, y, filename, dimmed=False):
     category = _file_category(filename)
     bg_hex, fg_hex = (T.BG_HOVER, T.SUBTLE_TEXT) if dimmed else _badge_colors(category)
@@ -1006,24 +1015,9 @@ class DifferenceDelegate(QStyledItemDelegate):
                     name_limit = max(0, top_rect.width() - badge_w - 8)
                     clipped = QFontMetrics(main_font).elidedText(primary, Qt.TextElideMode.ElideRight, name_limit)
                     name_w = QFontMetrics(main_font).horizontalAdvance(clipped)
-                    painter.setFont(main_font)
-                    painter.setPen(QColor(primary_color))
-                    painter.drawText(
-                        QRect(top_rect.x(), top_rect.y(), name_w + 2, top_rect.height()),
-                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                        clipped,
-                    )
-                    badge_x = top_rect.x() + name_w + 7
-                    if badge_x + badge_w <= top_rect.right() + 2:
-                        badge_rect = QRectF(badge_x, top_rect.y() + 2, badge_w, 15)
-                        bg, fg = (T.BG_TRACK, T.SUBTLE_TEXT) if dimmed else (T.VIOLET_SOFT, T.VIOLET_TEXT)
-                        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                        painter.setPen(Qt.PenStyle.NoPen)
-                        painter.setBrush(QColor(bg))
-                        painter.drawRoundedRect(badge_rect, 4, 4)
-                        painter.setFont(badge_font)
-                        painter.setPen(QColor(fg))
-                        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, "位置不同")
+                    _draw_text(painter, QRect(top_rect.x(), top_rect.y(), name_w + 2, top_rect.height()), clipped, main_font, primary_color)
+                    bg, fg = (T.BG_TRACK, T.SUBTLE_TEXT) if dimmed else (T.VIOLET_SOFT, T.VIOLET_TEXT)
+                    _draw_inline_pill(painter, top_rect.x() + name_w + 7, top_rect.y() + 2, "位置不同", option.font, bg, fg, top_rect.right() + 2)
                 else:
                     _draw_text(painter, top_rect, primary, main_font, primary_color)
                 _draw_text(painter, QRect(box.x(), center + 2, box.width(), 16), secondary, little, secondary_color)
@@ -1041,10 +1035,6 @@ class DifferenceDelegate(QStyledItemDelegate):
 
             sub_rect = QRect(box.x(), center + 2, box.width(), 17)
             if index.data(_NEWER_ROLE):
-                badge_font = QFont(option.font)
-                badge_font.setPixelSize(10)
-                badge_font.setWeight(QFont.Weight.DemiBold)
-                badge_w = QFontMetrics(badge_font).horizontalAdvance("较新") + 10
                 size_w = QFontMetrics(little).horizontalAdvance(secondary)
                 _draw_text(
                     painter,
@@ -1053,22 +1043,13 @@ class DifferenceDelegate(QStyledItemDelegate):
                     little,
                     secondary_color,
                 )
-                badge_x = sub_rect.x() + size_w + 7
-                if badge_x + badge_w <= sub_rect.right() + 2:
-                    badge_rect = QRectF(badge_x, sub_rect.y() + 1, badge_w, 15)
-                    if dimmed:
-                        bg, fg = T.BG_TRACK, T.SUBTLE_TEXT
-                    elif index.column() == 1:
-                        bg, fg = T.ACCENT_SOFT, T.ACCENT_TEXT
-                    else:
-                        bg, fg = T.SIDE2_SOFT, T.SIDE2_TEXT
-                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor(bg))
-                    painter.drawRoundedRect(badge_rect, 4, 4)
-                    painter.setFont(badge_font)
-                    painter.setPen(QColor(fg))
-                    painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, "较新")
+                if dimmed:
+                    bg, fg = T.BG_TRACK, T.SUBTLE_TEXT
+                elif index.column() == 1:
+                    bg, fg = T.ACCENT_SOFT, T.ACCENT_TEXT
+                else:
+                    bg, fg = T.SIDE2_SOFT, T.SIDE2_TEXT
+                _draw_inline_pill(painter, sub_rect.x() + size_w + 7, sub_rect.y() + 1, "较新", option.font, bg, fg, sub_rect.right() + 2)
             else:
                 _draw_text(painter, sub_rect, secondary, little, secondary_color)
         else:

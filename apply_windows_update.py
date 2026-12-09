@@ -85,19 +85,23 @@ def parse_program_archive(data: bytes, *, strict_manifest: bool = False) -> dict
     return files
 
 
+def _validate_launcher(launcher: Path, unsupported_message: str) -> None:
+    if (
+        launcher.name.casefold() not in tuple(name.casefold() for name in SUPPORTED_LAUNCHERS)
+        or not _plain(launcher, stat.S_ISREG)
+        or not has_portable_runtime(launcher.parent)
+    ):
+        raise ValueError(unsupported_message)
+
+
 def install_program_payload(
     launcher: Path, payload: bytes, files: dict[str, bytes], *, unsupported_message: str
 ) -> None:
     """Atomically stage `files` into `app/.releases/<sha256>` and switch `app/sync_qt.py`."""
+    _validate_launcher(launcher, unsupported_message)
     root = launcher.parent
     app = root / "app"
     entry = app / ENTRY_NAME
-    if (
-        launcher.name.casefold() not in tuple(name.casefold() for name in SUPPORTED_LAUNCHERS)
-        or not _plain(launcher, stat.S_ISREG)
-        or not has_portable_runtime(root)
-    ):
-        raise ValueError(unsupported_message)
 
     release_id = hashlib.sha256(payload).hexdigest()
     releases = app / ".releases"
@@ -145,12 +149,7 @@ def install_program_payload(
 
 def apply_update(launcher: Path, payload: Path) -> None:
     unsupported = "所选位置没有受支持的免安装版。请将完整免安装测试包解压到新文件夹后启动。"
-    if (
-        launcher.name.casefold() not in tuple(name.casefold() for name in SUPPORTED_LAUNCHERS)
-        or not _plain(launcher, stat.S_ISREG)
-        or not has_portable_runtime(launcher.parent)
-    ):
-        raise ValueError(unsupported)
+    _validate_launcher(launcher, unsupported)
     data = payload.read_bytes()
     files = parse_program_archive(data, strict_manifest=True)
     install_program_payload(launcher, data, files, unsupported_message=unsupported)

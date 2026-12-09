@@ -21,6 +21,7 @@ from functools import cache
 from pathlib import Path
 from typing import BinaryIO, Callable, Dict, Iterable, Mapping, Optional, Tuple
 
+from app_runtime import format_size
 from scan_progress import ScanControl, SyncControl, SyncStopped
 
 
@@ -46,6 +47,8 @@ _CLOUD_UNHYDRATED_ATTRS = (
     | _FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
 )
 _IO_REPARSE_TAG_DEDUP = 0x80000013
+_APPLEDOUBLE_MAGICS = (b"\x00\x05\x16\x07\x00\x01\x00\x00", b"\x00\x05\x16\x07\x00\x02\x00\x00")
+_PROVENANCE_ONLY_XATTRS = frozenset({"com.apple.provenance"})
 _SYSTEM_NAMES = {
     ".ds_store", ".fseventsd", ".spotlight-v100", ".temporaryitems",
     ".trashes", "$recycle.bin", "desktop.ini", "system volume information",
@@ -746,7 +749,7 @@ def _hash_files(tree: _TreeIndex, progress: _Progress, control: ScanControl) -> 
         reader.appledouble_header = bytearray() if size >= 26 and path.name.startswith("._") else None
         try:
             digest = _read_file(path, signature, reader=reader)
-            if reader.appledouble_header in (b"\x00\x05\x16\x07\x00\x01\x00\x00", b"\x00\x05\x16\x07\x00\x02\x00\x00"):
+            if reader.appledouble_header in _APPLEDOUBLE_MAGICS:
                 tree.entries[key] = _Entry("blocked")
             else:
                 snapshot = FileSnapshot(size, modified_ns, parts, digest, signature)
@@ -1126,6 +1129,7 @@ def _pinned_file(
                 except FileExistsError:
                     pass
                 else:
+                    _cleanup_macos_appledouble(folder, part, is_dir=True)
                     if dir_cache is not None:
                         dir_cache.record(folder, part)
             folder = _PinnedDirectory(folder.path / part, stack, folder)
@@ -1187,6 +1191,108 @@ def _staged_copy(
         )
     else:
         _write_copy(source, snapshot._signature, staged, fd, snapshot._digest)
+
+
+@cache
+def _macos_flistxattr():
+    func = ctypes.CDLL(None, use_errno=True).flistxattr
+    func.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+    func.restype = ctypes.c_ssize_t
+    return func
+
+
+def _list_xattrs_fd(fd: int) -> Optional[set[str]]:
+    flistxattr = _macos_flistxattr()
+    for _ in range(2):
+        size = flistxattr(fd, None, 0, 0)
+        if size < 0:
+            return None
+        if size == 0:
+            return set()
+        buf = ctypes.create_string_buffer(size)
+        got = flistxattr(fd, buf, size, 0)
+        if got >= 0:
+            return {name.decode("utf-8", "replace") for name in buf.raw[:got].split(b"\x00") if name}
+        if ctypes.get_errno() != errno.ERANGE:
+            return None
+    return None
+
+
+def _is_appledouble_at(dir_fd: Optional[int], reference) -> bool:
+    try:
+        info = os.stat(reference, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    if _is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size < 26:
+        return False
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(reference, flags, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        open_info = os.fstat(fd)
+        if _is_link(open_info) or not stat.S_ISREG(open_info.st_mode) or open_info.st_size < 26:
+            return False
+        header = os.read(fd, 8)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return header in _APPLEDOUBLE_MAGICS
+
+
+def _cleanup_appledouble_at(
+    dir_fd: int, name: str, *, target_exists: bool = True, is_dir: bool = False
+) -> None:
+    """Remove macOS kernel-generated provenance-only `._<name>` sidecars on non-xattr volumes."""
+    if sys.platform != "darwin" or not name or (name.startswith("._") and not name.startswith(_TEMP_PREFIX)):
+        return
+    sidecar = "._" + name
+    if not _is_appledouble_at(dir_fd, sidecar):
+        return
+    if target_exists:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if is_dir else getattr(os, "O_NONBLOCK", 0))
+        try:
+            fd = os.open(name, flags, dir_fd=dir_fd)
+        except OSError:
+            return
+        try:
+            xattrs = _list_xattrs_fd(fd)
+        finally:
+            os.close(fd)
+        if xattrs is None or not xattrs.issubset(_PROVENANCE_ONLY_XATTRS):
+            return
+    try:
+        os.unlink(sidecar, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _cleanup_macos_appledouble(
+    folder: _PinnedDirectory, name: str, *, target_exists: bool = True, is_dir: bool = False
+) -> None:
+    if sys.platform != "darwin" or folder.fd is None:
+        return
+    _cleanup_appledouble_at(folder.fd, name, target_exists=target_exists, is_dir=is_dir)
+
+
+def _cleanup_macos_appledouble_path(path: Path, *, target_exists: bool = True, is_dir: bool = False) -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        _cleanup_appledouble_at(dir_fd, path.name, target_exists=target_exists, is_dir=is_dir)
+    finally:
+        os.close(dir_fd)
 
 
 @cache
@@ -1310,6 +1416,7 @@ class _Transfer:
                 _verify_detached(self.previous, target)
             self.destination.folder.check()
             _commit_new(self.incoming, self.destination)
+            _cleanup_macos_appledouble(self.destination.folder, self.destination.name)
         except _IncompleteCopy:
             raise
         except OSError as error:
@@ -1317,6 +1424,7 @@ class _Transfer:
                 try:
                     self.destination.folder.check()
                     _commit_new(self.previous, self.destination)
+                    _cleanup_macos_appledouble(self.destination.folder, self.destination.name)
                     _flush_directory(self.destination.folder, allow_unsupported=True)
                 except OSError as restore_error:
                     raise OSError(f"{error} 已保留恢复副本（{self.folder.path}，{restore_error}）") from error
@@ -1387,6 +1495,7 @@ def _transfer(
             if dir_cache is not None:
                 dir_cache.check_fresh(destination.folder)
             directory.rmdir()
+            _cleanup_macos_appledouble(destination.folder, directory.name, target_exists=False)
             if dir_cache is not None:
                 dir_cache.sync_stamp(destination.folder)
         elif dir_cache is not None:
@@ -1401,6 +1510,7 @@ def _append_manifest(run: Path, record: dict) -> None:
         handle.write(line)
         handle.flush()
         os.fsync(handle.fileno())
+    _cleanup_macos_appledouble_path(manifest)
     _flush_directory(run, allow_unsupported=True)
 
 
@@ -1429,11 +1539,13 @@ def _new_run(backup_dir: Path, left_root: Path, right_root: Path) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     _directory(backup_dir)
     for folder in reversed(missing):
+        _cleanup_macos_appledouble_path(folder, is_dir=True)
         _flush_directory(folder.parent, allow_unsupported=True)
     now = datetime.now(timezone.utc)
     timestamp = now.strftime("%Y%m%dT%H%M%S%fZ")
     run = backup_dir / f"run-{timestamp}-{uuid.uuid4().hex}"
     run.mkdir()
+    _cleanup_macos_appledouble_path(run, is_dir=True)
     _append_manifest(
         run,
         {
@@ -1536,12 +1648,57 @@ def restore_archived_file(batch: Path, side: str, relative: str, destination: Pa
             _backup(target, current, run, side)
             with (run / ".complete").open("xb") as marker:
                 os.fsync(marker.fileno())
+            _cleanup_macos_appledouble_path(run / ".complete")
             _flush_directory(run, allow_unsupported=True)
             archived = run.joinpath(side, *current._parts)
         target.folder.check()
         transfer.publish(current)
         transfer.finish(current, verify_contents=True)
         return archived
+
+
+def _prune_empty_ancestors(
+    root: Path, root_id: _Identity, dir_parts: _Parts,
+    *, dir_cache: Optional[_DirectoryNameCache] = None,
+) -> None:
+    """Remove empty source ancestor directories inside `root` after relocating a file out."""
+    if not dir_parts:
+        return
+    transfer_sidecar_prefix = "._" + _TRANSFER_PREFIX
+    for depth in range(len(dir_parts), 0, -1):
+        parent_parts = dir_parts[:depth - 1]
+        leaf_name = dir_parts[depth - 1]
+        try:
+            with ExitStack() as stack:
+                parent = _PinnedDirectory(root, stack)
+                if parent.identity != root_id:
+                    return
+                for part in parent_parts:
+                    parent = _PinnedDirectory(parent.path / part, stack, parent)
+                with ExitStack() as leaf_stack:
+                    leaf = _PinnedDirectory(parent.path / leaf_name, leaf_stack, parent)
+                    has_other = False
+                    for entry in leaf.names():
+                        if entry.translate(_ASCII_LOWER).startswith(transfer_sidecar_prefix):
+                            pinned = leaf.file(entry)
+                            if _is_appledouble_at(leaf.fd, pinned.reference):
+                                try:
+                                    pinned.unlink()
+                                    continue
+                                except OSError:
+                                    pass
+                        has_other = True
+                        break
+                    if has_other:
+                        return
+                _cleanup_macos_appledouble(parent, leaf_name, is_dir=True)
+                parent.file(leaf_name).rmdir()
+                _cleanup_macos_appledouble(parent, leaf_name, target_exists=False)
+                if dir_cache is not None:
+                    dir_cache.invalidate(parent)
+                _flush_directory(parent, allow_unsupported=True)
+        except OSError:
+            return
 
 
 def _move_file(
@@ -1569,6 +1726,7 @@ def _move_file(
                     dir_cache.invalidate(current.folder)
     except OSError as error:
         return Outcome.FAILED, [str(error)]
+    _prune_empty_ancestors(moving_root, moving_id, moving_snapshot._parts[:-1], dir_cache=dir_cache)
     return Outcome.MOVED, []
 
 
@@ -1601,6 +1759,7 @@ def _publish_move(old: _Transfer, new: _Transfer, snapshot: FileSnapshot,
         destination.folder.check()
         _check_missing(destination)
         _commit_new(staged, destination)
+        _cleanup_macos_appledouble(destination.folder, destination.name)
         published = True
         if consumed:
             _check_detached_stat(destination, snapshot)
@@ -1636,6 +1795,7 @@ def _publish_move(old: _Transfer, new: _Transfer, snapshot: FileSnapshot,
                 else:
                     current.folder.check()
                     _commit_new(restore_from, current)
+                    _cleanup_macos_appledouble(current.folder, current.name)
                     _flush_directory(current.folder, allow_unsupported=True)
                     # A successful copy or hardlink leaves the private name behind.
                     try:
@@ -1658,17 +1818,6 @@ def _existing_ancestor(path: Path) -> Path:
     while not candidate.exists() and candidate != candidate.parent:
         candidate = candidate.parent
     return candidate
-
-
-def _human_bytes(size: int) -> str:
-    if size < 1024:
-        return f"{size:,} B"
-    value = float(size)
-    for unit in ("KB", "MB", "GB", "TB"):
-        value /= 1024.0
-        if value < 1024.0 or unit == "TB":
-            return f"{value:.1f} {unit}"
-    return f"{value:.1f} TB"
 
 
 def check_disk_space(
@@ -1726,7 +1875,7 @@ def check_disk_space(
         if required > free:
             labels = "、".join(item[0] for item in entries)
             problems.append(
-                f"{labels}所在磁盘剩余空间不足：预计至少需要 {_human_bytes(required)}，当前可用 {_human_bytes(free)}。"
+                f"{labels}所在磁盘剩余空间不足：预计至少需要 {format_size(required)}，当前可用 {format_size(free)}。"
             )
     return tuple(problems)
 
@@ -1882,6 +2031,7 @@ def apply_sync(
                 marker = run / ".complete"
                 with marker.open("xb") as handle:
                     os.fsync(handle.fileno())
+                _cleanup_macos_appledouble_path(marker)
                 _flush_directory(run, allow_unsupported=True)
         except OSError as error:
             errors.append(f"无法标记旧版本归档已完成（{run}，{error}）")

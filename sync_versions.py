@@ -12,7 +12,7 @@ import sys
 from typing import Optional
 from uuid import UUID
 
-from sync_engine import valid_archive_path, restore_archived_file
+from sync_engine import _is_link, restore_archived_file, valid_archive_path
 
 from app_runtime import APP_DATA_DIR, PACKAGED_RUN
 
@@ -21,8 +21,6 @@ VERSIONS_DIR = (APP_DATA_DIR if PACKAGED_RUN else Path(__file__).resolve().paren
 _MANIFEST = "清单.jsonl"
 _TEMP_PREFIX = ".__oneclicksync-"
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-_CLOUD_UNHYDRATED_ATTRS = 0x00001000 | 0x00040000 | 0x00400000
-_IO_REPARSE_TAG_DEDUP = 0x80000013
 _RPC_E_CHANGED_MODE = -2147417850  # 0x80010106
 
 
@@ -39,23 +37,6 @@ class BackupEntry:
     modified_ns: int
     sha256: str
     complete: bool
-
-
-def _is_benign_reparse_tag(tag: int) -> bool:
-    if tag == 0 or (tag & 0x20000000):
-        return False
-    return (tag & 0xFFFF0000) == 0x90000000 or tag == _IO_REPARSE_TAG_DEDUP
-
-
-def _is_link(info: os.stat_result) -> bool:
-    if stat.S_ISLNK(info.st_mode):
-        return True
-    attrs = getattr(info, "st_file_attributes", 0)
-    if not (attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-        return False
-    if attrs & _CLOUD_UNHYDRATED_ATTRS:
-        return True
-    return not _is_benign_reparse_tag(getattr(info, "st_reparse_tag", 0))
 
 
 def _batch_needs_review(folder: Path) -> bool:
@@ -78,17 +59,17 @@ def _batch_needs_review(folder: Path) -> bool:
     return False
 
 
-def _check_directory(path: Path) -> None:
+def _check_directory(path: Path, message_prefix: str = "文件夹不可用或是链接") -> None:
     info = path.lstat()
     if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-        raise OSError(f"文件夹不可用或是链接：{path}")
+        raise OSError(f"{message_prefix}：{path}")
 
 
-def open_local_folder(folder: Path) -> None:
+def open_local_folder(folder: Path, *, _error_prefix: str = "文件夹不可用或是链接") -> None:
     """Show `folder` in Finder or File Explorer."""
     target = Path(folder)
     target.mkdir(parents=True, exist_ok=True)
-    _check_directory(target)
+    _check_directory(target, _error_prefix)
     if sys.platform == "darwin":
         subprocess.run(["/usr/bin/open", str(target)], check=True)
     elif os.name == "nt":
@@ -99,12 +80,7 @@ def open_local_folder(folder: Path) -> None:
 
 def open_versions_folder(versions_dir: Path = VERSIONS_DIR) -> None:
     """Show app-local copies in Finder or File Explorer."""
-    target = Path(versions_dir)
-    target.mkdir(parents=True, exist_ok=True)
-    info = target.lstat()
-    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-        raise OSError(f"旧版本目录不是普通文件夹：{target}")
-    open_local_folder(target)
+    open_local_folder(versions_dir, _error_prefix="旧版本目录不是普通文件夹")
 
 
 def list_backup_entries(versions_dir: Path = VERSIONS_DIR, *, warnings: Optional[list[str]] = None) -> tuple[BackupEntry, ...]:

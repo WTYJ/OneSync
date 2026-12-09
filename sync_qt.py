@@ -4,36 +4,29 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
-from enum import Enum
 import os
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread
+from threading import Lock
 from time import monotonic
 
-from PySide6 import __version__ as PYSIDE_VERSION
-from PySide6.QtCore import QObject, QPoint, QSignalBlocker, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, QSignalBlocker, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QFrame,
     QHBoxLayout, QHeaderView, QMainWindow,
-    QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QStackedWidget,
+    QProgressBar, QPushButton, QSizePolicy, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 
 from app_runtime import (
-    APP_NAME, APP_RELEASES_URL, APP_REPO, APP_REPO_URL, APP_VERSION, LOG, LOG_DIR, LOG_FILE,
-    configure_logging, runtime_mode_label,
+    APP_NAME, APP_VERSION, LOG, LOG_DIR, LOG_FILE,
+    configure_logging, format_size,
 )
-from app_updater import (
-    UpdateCancelled, apply_windows_portable_update, default_download_dir, download_asset,
-    fetch_latest_release, find_portable_launcher, format_release_notes, format_size,
-    is_newer_version, reveal_in_file_manager, select_asset,
-)
+from app_updater import reveal_in_file_manager
 from qt_dialogs import (
-    CompactElidedLabel, FolderCard, HairlineSplitter, IgnoreRulesDialog, LogDialog,
+    AboutDialog, CompactElidedLabel, FolderCard, HairlineSplitter, IgnoreRulesDialog, LogDialog,
     OperationSignals, SearchField, SingleLineLabel, VersionsDialog,
     button, label, show_message_dialog, show_report_dialog,
 )
@@ -43,24 +36,14 @@ from qt_diff import (
 )
 from qt_folders import FolderTree, in_folder, summarize_folders
 from qt_style import (
-    ButtonFocusFilter, FilterTab, RoundedDialog, RoundedMenu, T,
+    ButtonFocusFilter, FilterTab, RoundedMenu, T,
     app_icon_pixmap, apply_theme, clear_recent_pairs, interface_icon,
-    load_ignore_patterns, load_recent_pairs, load_theme_mode, repolish,
-    save_ignore_patterns, save_recent_pair, save_theme_mode,
+    load_ignore_patterns, load_recent_pairs, load_theme_mode,
+    save_ignore_patterns, save_recent_pair, save_theme_mode, set_dynamic_property,
 )
 from scan_progress import ScanControl, SyncControl
 from sync_engine import Action, Outcome, apply_sync, check_disk_space, scan
 from sync_versions import VERSIONS_DIR, move_versions_to_trash, open_local_folder, restore_backup_entry
-
-
-class WindowState(str, Enum):
-    IDLE = "idle"
-    SCANNING = "scanning"
-    REVIEWING = "reviewing"
-    SYNCING = "syncing"
-    CLEANING = "cleaning"
-    RESTORING = "restoring"
-    COMPLETED = "completed"
 
 
 PLAN_FILTERS = (
@@ -193,444 +176,6 @@ class PlanFilter(QSortFilterProxyModel):
         return self.matches_source_row(source_row)
 
 
-class _UpdateSignals(QObject):
-    """Workers retain this sender until completion, even after the dialog closes."""
-
-    check_completed = Signal(object, str)
-    download_progress = Signal(int, int)
-    download_stage = Signal(str)
-    download_completed = Signal(str, object, str)
-
-
-class AboutDialog(RoundedDialog):
-    """About dialog showing version info, GitHub update check, download, and Windows portable update."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent, f"关于{APP_NAME}")
-        self.setFixedWidth(500)
-        self._closed = False
-        self._busy = False
-        self._state = "idle"
-        self._release = None
-        self._asset = None
-        self._update_mode = "browser"
-        self._downloaded_path = None
-        self._portable_launcher = find_portable_launcher()
-        self._cancel_event = Event()
-
-        self._signals = _UpdateSignals()
-        self._signals.check_completed.connect(self._on_check_completed, Qt.ConnectionType.QueuedConnection)
-        self._signals.download_progress.connect(self._on_download_progress, Qt.ConnectionType.QueuedConnection)
-        self._signals.download_stage.connect(self._on_download_stage, Qt.ConnectionType.QueuedConnection)
-        self._signals.download_completed.connect(self._on_download_completed, Qt.ConnectionType.QueuedConnection)
-
-        self._build_content()
-        self._apply_state()
-
-    def _host_busy(self) -> bool:
-        host = self.parentWidget()
-        return bool(host is not None and getattr(host, "future", None) is not None)
-
-    def _build_content(self):
-        hero = QHBoxLayout()
-        hero.setContentsMargins(0, 2, 0, 4)
-        hero.setSpacing(14)
-
-        icon = label()
-        icon.setPixmap(app_icon_pixmap(52, 2.0, inset=0))
-        icon.setFixedSize(52, 52)
-        hero.addWidget(icon, alignment=Qt.AlignmentFlag.AlignTop)
-
-        info = QVBoxLayout()
-        info.setContentsMargins(0, 0, 0, 0)
-        info.setSpacing(4)
-
-        title_row = QHBoxLayout()
-        title_row.setContentsMargins(0, 0, 0, 0)
-        title_row.setSpacing(8)
-        title_row.addWidget(label(f"OneSync（{APP_NAME}）", "dialogTitle"))
-        title_row.addWidget(label(f"v{APP_VERSION}", "preview"), alignment=Qt.AlignmentFlag.AlignVCenter)
-        title_row.addWidget(label(runtime_mode_label(), "version"), alignment=Qt.AlignmentFlag.AlignVCenter)
-        title_row.addStretch(1)
-        info.addLayout(title_row)
-
-        desc = label("轻量、安全的跨平台本地文件夹双向同步工具（不传播删除 · 覆盖前自动备份）。", "muted")
-        desc.setWordWrap(True)
-        info.addWidget(desc)
-
-        py_ver = sys.version.split()[0]
-        info.addWidget(label(f"Python {py_ver}  ·  PySide6 {PYSIDE_VERSION}  ·  MIT License", "quiet"))
-        hero.addLayout(info, 1)
-        self.body.addLayout(hero)
-
-        card = QFrame()
-        card.setProperty("role", "updateCard")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(14, 12, 14, 12)
-        card_layout.setSpacing(8)
-
-        top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
-        top.setSpacing(8)
-        self.status_badge = label("版本更新", "detailBadge")
-        self.status_badge.setProperty("tone", "neutral")
-        top.addWidget(self.status_badge)
-        self.status_title = SingleLineLabel("检查 GitHub 最新正式版本", "heading", elide=Qt.TextElideMode.ElideRight)
-        top.addWidget(self.status_title, 1)
-        self.check_button = button("检查更新", self.start_check, "scan", "refresh", T.ACCENT_TEXT, 14)
-        self.check_button.setFixedHeight(30)
-        top.addWidget(self.check_button)
-        card_layout.addLayout(top)
-
-        self.status_detail = SingleLineLabel(
-            f"当前版本 v{APP_VERSION}  ·  发布仓库：{APP_REPO}", "quiet", elide=Qt.TextElideMode.ElideMiddle,
-        )
-        card_layout.addWidget(self.status_detail)
-
-        self.notes_box = QPlainTextEdit(readOnly=True)
-        self.notes_box.setMaximumHeight(112)
-        self.notes_box.hide()
-        card_layout.addWidget(self.notes_box)
-
-        self.progress_bar = QProgressBar(minimum=0, maximum=0, textVisible=False)
-        self.progress_bar.setFixedHeight(6)
-        self.progress_bar.hide()
-        card_layout.addWidget(self.progress_bar)
-
-        self.progress_label = SingleLineLabel("", "quiet", elide=Qt.TextElideMode.ElideRight)
-        self.progress_label.hide()
-        card_layout.addWidget(self.progress_label)
-
-        self.action_row = QWidget()
-        actions = QHBoxLayout(self.action_row)
-        actions.setContentsMargins(0, 2, 0, 0)
-        actions.setSpacing(8)
-        self.primary_action_button = button("", self._run_primary_action, "primary", "download", "#FFFFFF", 14)
-        self.primary_action_button.setFixedHeight(34)
-        actions.addWidget(self.primary_action_button)
-
-        self.secondary_action_button = button("前往发布页", self._open_release_page, "", "external", T.INK_SECONDARY, 14)
-        self.secondary_action_button.setFixedHeight(34)
-        actions.addWidget(self.secondary_action_button)
-        actions.addStretch(1)
-        self.action_row.hide()
-        card_layout.addWidget(self.action_row)
-
-        self.body.addWidget(card)
-
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 4, 0, 0)
-        footer.setSpacing(8)
-        self.repo_button = button("GitHub 主页", lambda: self._open_url(APP_REPO_URL), "", "external", T.INK_SECONDARY, 14)
-        self.releases_button = button("发布页面", lambda: self._open_url(APP_RELEASES_URL), "", "external", T.INK_SECONDARY, 14)
-        self.close_button = button("关闭", self.accept)
-        for ctrl in (self.repo_button, self.releases_button, self.close_button):
-            ctrl.setFixedHeight(34)
-        footer.addWidget(self.repo_button)
-        footer.addWidget(self.releases_button)
-        footer.addStretch(1)
-        footer.addWidget(self.close_button)
-        self.body.addLayout(footer)
-
-    def _set_badge(self, text: str, tone: str) -> None:
-        self.status_badge.setText(text)
-        if self.status_badge.property("tone") != tone:
-            self.status_badge.setProperty("tone", tone)
-            repolish(self.status_badge)
-
-    def _set_primary_style(self, text: str, role: str, icon_name: str = "") -> None:
-        self.primary_action_button.setText(text)
-        if self.primary_action_button.property("role") != role:
-            self.primary_action_button.setProperty("role", role)
-            repolish(self.primary_action_button)
-        if icon_name:
-            color = "#FFFFFF" if role == "primary" else T.INK_SECONDARY
-            self.primary_action_button.setIcon(interface_icon(icon_name, 14, color))
-            self.primary_action_button.setIconSize(QSize(14, 14))
-        else:
-            self.primary_action_button.setIcon(QIcon())
-
-    def _can_apply_portable_update(self) -> bool:
-        return (
-            self._update_mode == "windows_portable_update" and self._portable_launcher is not None
-            and self._asset is not None and self._asset.has_valid_sha256
-        )
-
-    def _apply_state(self) -> None:
-        self.check_button.setEnabled(not self._busy)
-        self.notes_box.hide()
-        self.progress_bar.hide()
-        self.progress_label.hide()
-        self.action_row.hide()
-        self.primary_action_button.show()
-        self.primary_action_button.setEnabled(True)
-        self.secondary_action_button.show()
-
-        if self._state == "idle":
-            self._set_badge("版本更新", "neutral")
-            self.status_title.set_full_text("点击检查 GitHub 最新正式版本")
-            self.status_detail.set_full_text(f"当前版本 v{APP_VERSION}  ·  发布仓库：{APP_REPO}")
-            self.check_button.setText("检查更新")
-        elif self._state == "checking":
-            self._set_badge("检查中", "info")
-            self.status_title.set_full_text("正在连接 GitHub 获取最新版本…")
-            self.status_detail.set_full_text(f"正在查询 {APP_REPO} 的最新 Release")
-            self.progress_bar.setRange(0, 0)
-            self.progress_bar.show()
-        elif self._state == "up_to_date" and self._release is not None:
-            self._set_badge("已是最新", "success")
-            self.status_title.set_full_text(f"当前已是最新版本（v{APP_VERSION}）")
-            published = f" · 发布于 {self._release.published_at}" if self._release.published_at else ""
-            self.status_detail.set_full_text(f"GitHub 最新版本：{self._release.tag_name}{published}")
-            self.check_button.setText("重新检查")
-        elif self._state == "available" and self._release is not None:
-            self._set_badge("有新版本", "info")
-            self.status_title.set_full_text(f"发现新版本 v{self._release.version}")
-            parts = []
-            if self._release.published_at:
-                parts.append(f"发布于 {self._release.published_at}")
-            if self._asset is not None:
-                parts.append(f"{self._asset.name} ({format_size(self._asset.size)})")
-            else:
-                parts.append("请前往 GitHub 发布页选择对应平台安装包")
-            self.status_detail.set_full_text("  ·  ".join(parts))
-            self.check_button.setText("重新检查")
-            cleaned = format_release_notes(self._release.notes)
-            if cleaned:
-                self.notes_box.setPlainText(cleaned)
-                self.notes_box.show()
-            self.action_row.show()
-            if self._can_apply_portable_update():
-                self._set_primary_style(f"下载并更新 ({format_size(self._asset.size)})", "primary", "download")
-                if self._host_busy():
-                    self.primary_action_button.setEnabled(False)
-                    self.primary_action_button.setToolTip("请等待当前扫描或同步完成后再应用更新")
-                else:
-                    self.primary_action_button.setToolTip("")
-            elif self._asset is not None:
-                self._set_primary_style(f"下载新版本 ({format_size(self._asset.size)})", "primary", "download")
-            else:
-                self._set_primary_style("前往发布页下载", "primary", "external")
-                self.secondary_action_button.hide()
-        elif self._state == "downloading":
-            self._set_badge("下载中", "info")
-            self.status_title.set_full_text(
-                f"正在下载 {self._asset.name}…" if self._asset else "正在下载更新…"
-            )
-            self.progress_bar.show()
-            self.progress_label.show()
-            self.action_row.show()
-            self._set_primary_style("取消下载", "")
-            self.secondary_action_button.hide()
-        elif self._state == "downloaded" and self._release is not None:
-            self._set_badge("下载完成", "success")
-            verified = " · SHA-256 校验通过" if (self._asset and self._asset.sha256) else ""
-            self.status_title.set_full_text(f"已下载 v{self._release.version}{verified}")
-            self.status_detail.set_full_text(str(self._downloaded_path))
-            self.check_button.setText("重新检查")
-            self.action_row.show()
-            reveal_label = "在访达中显示" if sys.platform == "darwin" else "打开所在文件夹"
-            self._set_primary_style(reveal_label, "primary", "folder_open")
-        elif self._state == "applied" and self._release is not None:
-            self._set_badge("更新就绪", "success")
-            self.status_title.set_full_text(f"已安装 v{self._release.version}，重启软件后生效")
-            self.status_detail.set_full_text("已原子写入免安装程序目录，现有运行环境与配置不受影响。")
-            self.check_button.setText("重新检查")
-            self.action_row.show()
-            self._set_primary_style("立即重启生效", "primary", "refresh")
-            if self._host_busy():
-                self.primary_action_button.setEnabled(False)
-                self.primary_action_button.setToolTip("请等待当前扫描或同步完成后再重启")
-            self.secondary_action_button.hide()
-        elif self._state == "error":
-            self._set_badge("操作失败", "danger")
-            self.check_button.setText("重试")
-            self.action_row.show()
-            self.primary_action_button.hide()
-            self.secondary_action_button.show()
-
-        self.adjustSize()
-
-    def start_check(self) -> None:
-        if self._busy:
-            return
-        self._busy = True
-        self._state = "checking"
-        self._apply_state()
-        signals = self._signals
-
-        def worker():
-            try:
-                release = fetch_latest_release()
-            except Exception as error:
-                LOG.warning("检查更新失败 · %s", error)
-                signals.check_completed.emit(None, str(error))
-            else:
-                LOG.info("检查更新完成 · 最新版本 %s（当前 %s）", release.version, APP_VERSION)
-                signals.check_completed.emit(release, "")
-
-        Thread(target=worker, daemon=True).start()
-
-    def _on_check_completed(self, release, error: str) -> None:
-        if self._closed:
-            return
-        self._busy = False
-        if error or release is None:
-            self._state = "error"
-            self.status_title.set_full_text("检查更新失败")
-            self.status_detail.set_full_text(error or "无法获取最新版本信息。")
-            self._apply_state()
-            return
-
-        self._release = release
-        self._downloaded_path = None
-        if is_newer_version(release.version, APP_VERSION):
-            self._asset, self._update_mode = select_asset(release)
-            self._state = "available"
-        else:
-            self._asset, self._update_mode = None, "browser"
-            self._state = "up_to_date"
-        self._apply_state()
-
-    def _run_primary_action(self) -> None:
-        if self._state == "downloading":
-            self._cancel_event.set()
-            self.primary_action_button.setEnabled(False)
-            self.progress_label.set_full_text("正在取消下载…")
-            return
-        if self._state == "downloaded" and self._downloaded_path is not None:
-            try:
-                reveal_in_file_manager(self._downloaded_path)
-            except Exception:
-                self._open_url(QUrl.fromLocalFile(str(self._downloaded_path.parent)).toString())
-            return
-        if self._state == "applied":
-            if self._host_busy():
-                return
-            launcher = self._portable_launcher
-            self.accept()
-            host = self.parentWidget()
-            if host is not None and host.close() and launcher is not None and launcher.is_file():
-                try:
-                    subprocess.Popen([str(launcher)], cwd=str(launcher.parent))
-                except OSError as error:
-                    LOG.warning("自动重启免安装版失败 · %s", error)
-            return
-        if self._state != "available":
-            return
-        if self._asset is None:
-            self._open_release_page()
-            return
-        self._start_download()
-
-    def _start_download(self) -> None:
-        if self._busy or self._asset is None:
-            return
-        if self._can_apply_portable_update() and self._host_busy():
-            return
-        self._busy = True
-        self._cancel_event = Event()
-        self._state = "downloading"
-        self.progress_bar.setRange(0, 1000 if self._asset.size else 0)
-        self.progress_bar.setValue(0)
-        self.progress_label.set_full_text("正在连接下载服务器…")
-        self.primary_action_button.setEnabled(True)
-        self._apply_state()
-
-        asset = self._asset
-        apply_in_place = self._can_apply_portable_update()
-        launcher = self._portable_launcher
-        cancel_event = self._cancel_event
-        signals = self._signals
-        version = self._release.version if self._release else ""
-
-        def report(done: int, total: int) -> None:
-            signals.download_progress.emit(done, total)
-
-        def worker():
-            try:
-                if apply_in_place and launcher is not None:
-                    with TemporaryDirectory(prefix="onesync-update-") as tmp:
-                        zip_path = download_asset(asset, Path(tmp), progress=report, cancel_event=cancel_event)
-                        signals.download_stage.emit("正在校验并原子写入程序更新…")
-                        if cancel_event.is_set():
-                            raise UpdateCancelled("下载已取消。")
-                        apply_windows_portable_update(zip_path, launcher, expected_sha256=asset.sha256)
-                    LOG.info("免安装版应用内更新完成 · 版本 %s", version)
-                    signals.download_completed.emit("applied", None, "")
-                else:
-                    dest_dir = default_download_dir()
-                    saved = download_asset(asset, dest_dir, progress=report, cancel_event=cancel_event)
-                    LOG.info("新版本下载完成 · %s", saved)
-                    signals.download_completed.emit("downloaded", saved, "")
-            except UpdateCancelled:
-                signals.download_completed.emit("cancelled", None, "")
-            except Exception as error:
-                LOG.warning("更新下载失败 · %s", error)
-                signals.download_completed.emit("error", None, str(error))
-
-        Thread(target=worker, daemon=True).start()
-
-    def _on_download_progress(self, done: int, total: int) -> None:
-        if self._closed or self._state != "downloading":
-            return
-        if total > 0:
-            fraction = min(1.0, done / total)
-            self.progress_bar.setRange(0, 1000)
-            self.progress_bar.setValue(int(fraction * 1000))
-            self.progress_label.set_full_text(
-                f"已下载 {format_size(done)} / {format_size(total)}（{int(fraction * 100)}%）"
-            )
-        else:
-            self.progress_bar.setRange(0, 0)
-            self.progress_label.set_full_text(f"已下载 {format_size(done)}")
-
-    def _on_download_stage(self, message: str) -> None:
-        if self._closed or self._state != "downloading":
-            return
-        self._set_badge("正在更新", "info")
-        self.progress_bar.setRange(0, 0)
-        self.progress_label.set_full_text(message)
-        self.primary_action_button.setEnabled(False)
-
-    def _on_download_completed(self, outcome: str, path, error: str) -> None:
-        if self._closed:
-            return
-        self._busy = False
-        self.primary_action_button.setEnabled(True)
-        if outcome == "cancelled":
-            self._state = "available"
-        elif outcome == "downloaded":
-            self._downloaded_path = path
-            self._state = "downloaded"
-        elif outcome == "applied":
-            self._state = "applied"
-        else:
-            self._state = "error"
-            self.status_title.set_full_text("下载或更新失败")
-            self.status_detail.set_full_text(error or "请重试或前往 GitHub 发布页手动下载。")
-        self._apply_state()
-
-    def _open_release_page(self) -> None:
-        self._open_url(self._release.html_url if self._release is not None else APP_RELEASES_URL)
-
-    @staticmethod
-    def _open_url(url: str) -> None:
-        QDesktopServices.openUrl(QUrl(url))
-
-    def _stop_workers(self) -> None:
-        self._closed = True
-        self._cancel_event.set()
-
-    def done(self, result: int) -> None:
-        self._stop_workers()
-        super().done(result)
-
-    def closeEvent(self, event) -> None:
-        self._stop_workers()
-        super().closeEvent(event)
-
-
 class SyncWindow(QMainWindow):
     def __init__(self, *, preview=False, backup_dir=VERSIONS_DIR, theme_mode=None, ignore_patterns=None):
         super().__init__()
@@ -647,7 +192,6 @@ class SyncWindow(QMainWindow):
             else (() if preview else load_ignore_patterns())
         )
         self._applying_theme = False
-        self.window_state = WindowState.IDLE
         self.plan = None
         self.plan_applied = False
         self.result = None
@@ -1150,12 +694,7 @@ class SyncWindow(QMainWindow):
         layout.addWidget(self.continue_remaining_button)
         return footer
 
-    def set_theme_mode(self, mode: str, *, persist: bool = True) -> None:
-        if mode not in ("system", "light", "dark"):
-            return
-        self.theme_mode = mode
-        if persist and not self.preview:
-            save_theme_mode(mode)
+    def _apply_theme_to_app(self, mode: str) -> None:
         app = QApplication.instance()
         self._applying_theme = True
         try:
@@ -1165,23 +704,21 @@ class SyncWindow(QMainWindow):
             self._applying_theme = False
         self._refresh_theme_assets()
 
-    def _on_system_theme_changed(self, _scheme=None):
-        if self._applying_theme or self.theme_mode != "system":
+    def set_theme_mode(self, mode: str, *, persist: bool = True) -> None:
+        if mode not in ("system", "light", "dark"):
             return
-        app = QApplication.instance()
-        self._applying_theme = True
-        try:
-            if app is not None:
-                apply_theme(app, "system")
-        finally:
-            self._applying_theme = False
-        self._refresh_theme_assets()
+        self.theme_mode = mode
+        if persist and not self.preview:
+            save_theme_mode(mode)
+        self._apply_theme_to_app(mode)
+
+    def _on_system_theme_changed(self, _scheme=None):
+        if not self._applying_theme and self.theme_mode == "system":
+            self._apply_theme_to_app("system")
 
     def _sync_theme_button(self):
-        labels = {"system": "跟随系统", "light": "浅色模式", "dark": "深色模式"}
-        icon_name = "moon" if T.is_dark else "sun"
-        if self.theme_mode == "system":
-            icon_name = "monitor"
+        labels = {key: caption for key, caption, _ in THEME_OPTIONS}
+        icon_name = "monitor" if self.theme_mode == "system" else ("moon" if T.is_dark else "sun")
         self.theme_button.setText(labels[self.theme_mode])
         self.theme_button.setIcon(interface_icon(icon_name, 15, T.INK_SECONDARY))
         self.theme_button.setToolTip(f"切换外观主题（当前：{labels[self.theme_mode]}）")
@@ -1279,6 +816,15 @@ class SyncWindow(QMainWindow):
                     self._scan()
         dialog.deleteLater()
 
+    def _reset_plan_state(self):
+        self.plan = None
+        self.plan_applied = False
+        self.result = None
+        self.result_summary = ""
+        self.model.set_plan(None)
+        self.folder_tree.set_differences(())
+        self._reset_filters(PLAN_FILTERS)
+
     def _go_home(self):
         if self.future is not None:
             return
@@ -1295,17 +841,10 @@ class SyncWindow(QMainWindow):
             self.backup_dir = VERSIONS_DIR
             self.ignore_patterns = load_ignore_patterns()
             self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
-        self.window_state = WindowState.IDLE
-        self.plan = None
-        self.plan_applied = False
-        self.result = None
-        self.result_summary = ""
         for card in (self.left_card, self.right_card):
             card.clear_folder()
         self.model.folder_headers = ("文件夹 ①", "文件夹 ②")
-        self.model.set_plan(None)
-        self.folder_tree.set_differences(())
-        self._reset_filters(PLAN_FILTERS)
+        self._reset_plan_state()
         self._set_status("先扫描并核对差异，覆盖前会自动备份旧版本。")
         self._refresh_controls()
         self.left_card.pick_button.setFocus()
@@ -1342,20 +881,45 @@ class SyncWindow(QMainWindow):
             row = source.row()
             self.model.set_rows_ignored([row], not self.model.is_ignored(row))
 
-    def _apply_selected_side(self, side: str):
-        if not self.model.editable:
-            return
-        rows = [r for r in self._selected_source_rows() if not self.model.is_ignored(r)]
-        conflicts = []
-        relocated = []
-        for r in rows:
-            diff = self.model.difference_at(r)
+    def _partition_rows(self, rows, *, pending_only: bool = False):
+        """Split source rows into `(active, ignored, ready, conflicts, relocated)` buckets."""
+        active, ignored, ready, conflicts, relocated = [], [], [], [], []
+        for row in rows:
+            if self.model.is_ignored(row):
+                ignored.append(row)
+                continue
+            active.append(row)
+            needs_decision = self.model.needs_decision(row)
+            if not needs_decision:
+                ready.append(row)
+            if pending_only and not needs_decision:
+                continue
+            diff = self.model.difference_at(row)
             if diff is None:
                 continue
             if diff.is_relocated:
-                relocated.append(r)
+                relocated.append(row)
             elif diff.left is not None and diff.right is not None:
-                conflicts.append(r)
+                conflicts.append(row)
+        return active, ignored, ready, conflicts, relocated
+
+    def _active_filter_category(self) -> str:
+        checked = self.filter_group.checkedButton()
+        return checked.property("category") if checked is not None else "all"
+
+    def _all_differences_ignored(self) -> bool:
+        return (
+            self.plan is not None
+            and self.result is None
+            and self.proxy.category != "ignored"
+            and self.model.ignored_count() == len(self.plan.differences)
+            and self.model.ignored_count() > 0
+        )
+
+    def _apply_selected_side(self, side: str):
+        if not self.model.editable:
+            return
+        _, _, _, conflicts, relocated = self._partition_rows(self._selected_source_rows())
         if conflicts:
             self.model.set_rows_action(
                 conflicts, Action.LEFT_TO_RIGHT if side == "left" else Action.RIGHT_TO_LEFT
@@ -1403,9 +967,7 @@ class SyncWindow(QMainWindow):
             self.filter_buttons["all"].setChecked(True)
             self.proxy.category = "all"
         self._sync_folder_tree_differences()
-        checked = self.filter_group.checkedButton()
-        category = checked.property("category") if checked is not None else "all"
-        self.proxy.filter_by(category, self.search.text(), self.folder_tree.scope)
+        self.proxy.filter_by(self._active_filter_category(), self.search.text(), self.folder_tree.scope)
         self._select_first()
 
     def _sync_session_ignore_buttons(self):
@@ -1423,18 +985,7 @@ class SyncWindow(QMainWindow):
                 ctrl.hide()
             return
 
-        active_rows = [r for r in selected if not self.model.is_ignored(r)]
-        ready_rows = [r for r in active_rows if not self.model.needs_decision(r)]
-        conflicts = []
-        relocated = []
-        for r in active_rows:
-            diff = self.model.difference_at(r)
-            if diff is None:
-                continue
-            if diff.is_relocated:
-                relocated.append(r)
-            elif diff.left is not None and diff.right is not None:
-                conflicts.append(r)
+        _, _, ready_rows, conflicts, relocated = self._partition_rows(selected)
 
         show_check = not in_ignored and bool(ready_rows)
         self.ctx_toggle_check_button.setVisible(show_check)
@@ -1565,6 +1116,19 @@ class SyncWindow(QMainWindow):
             menu.exec(self.folder_tree.viewport().mapToGlobal(pos))
             menu.deleteLater()
 
+    def _add_side_choice_actions(self, menu, section_title, targets, specs, single_row, current_action, icon_name, icon_size):
+        menu.add_section(section_title)
+        for act_enum, caption, color in specs:
+            suffix = ""
+            if single_row is not None and current_action == act_enum.value and self.model.is_included(single_row):
+                suffix = "  ✓"
+            elif single_row is None:
+                suffix = f"（{len(targets):,} 项）"
+            item_act = menu.addAction(interface_icon(icon_name, icon_size, color), f"{caption}{suffix}")
+            item_act.triggered.connect(
+                lambda _=False, a=act_enum, rows=targets: self.model.set_rows_action(rows, a)
+            )
+
     def _build_table_context_menu(self, rows: list[int]):
         if self.plan is None or not rows:
             return None
@@ -1593,10 +1157,8 @@ class SyncWindow(QMainWindow):
             )
 
         if editable:
-            ignored_rows = [r for r in rows if self.model.is_ignored(r)]
-            active_rows = [r for r in rows if not self.model.is_ignored(r)]
+            active_rows, ignored_rows, ready, conflicts, relocated = self._partition_rows(rows)
             if active_rows:
-                ready = [r for r in active_rows if not self.model.needs_decision(r)]
                 if ready:
                     unchecked = any(not self.model.is_included(r) for r in ready)
                     if single:
@@ -1613,47 +1175,30 @@ class SyncWindow(QMainWindow):
                 ignore_act = menu.addAction(interface_icon("eye_off", 15, T.MUTED), ignore_label)
                 ignore_act.triggered.connect(lambda _=False, targets=active_rows: self.model.set_rows_ignored(targets, True))
 
-                conflicts = []
-                relocated = []
-                for r in active_rows:
-                    diff = self.model.difference_at(r)
-                    if diff is None:
-                        continue
-                    if diff.is_relocated:
-                        relocated.append(r)
-                    elif diff.left is not None and diff.right is not None:
-                        conflicts.append(r)
+                single_row = rows[0] if single else None
                 current_action = self.model.index(rows[0], 3).data(Qt.ItemDataRole.EditRole) if single else None
                 if conflicts:
-                    menu.add_section("同步方向" if single else f"批量选择版本（{len(conflicts):,} 项）")
-                    for act_enum, side_label, color in (
-                        (Action.LEFT_TO_RIGHT, left_label, T.ACCENT),
-                        (Action.RIGHT_TO_LEFT, right_label, T.SIDE2),
-                    ):
-                        suffix = ""
-                        if single and current_action == act_enum.value and self.model.is_included(rows[0]):
-                            suffix = "  ✓"
-                        elif not single:
-                            suffix = f"（{len(conflicts):,} 项）"
-                        item_act = menu.addAction(interface_icon("dot", 14, color), f"采用 {side_label}{suffix}")
-                        item_act.triggered.connect(
-                            lambda _=False, a=act_enum, targets=conflicts: self.model.set_rows_action(targets, a)
-                        )
+                    self._add_side_choice_actions(
+                        menu,
+                        "同步方向" if single else f"批量选择版本（{len(conflicts):,} 项）",
+                        conflicts,
+                        (
+                            (Action.LEFT_TO_RIGHT, f"采用 {left_label}", T.ACCENT),
+                            (Action.RIGHT_TO_LEFT, f"采用 {right_label}", T.SIDE2),
+                        ),
+                        single_row, current_action, "dot", 14,
+                    )
                 if relocated:
-                    menu.add_section("整理文件位置" if single else f"批量整理位置（{len(relocated):,} 项）")
-                    for act_enum, caption, color in (
-                        (Action.ALIGN_RIGHT, f"按 {left_label} 位置整理 ②", T.ACCENT),
-                        (Action.ALIGN_LEFT, f"按 {right_label} 位置整理 ①", T.SIDE2),
-                    ):
-                        suffix = ""
-                        if single and current_action == act_enum.value and self.model.is_included(rows[0]):
-                            suffix = "  ✓"
-                        elif not single:
-                            suffix = f"（{len(relocated):,} 项）"
-                        item_act = menu.addAction(interface_icon("move", 15, color), f"{caption}{suffix}")
-                        item_act.triggered.connect(
-                            lambda _=False, a=act_enum, targets=relocated: self.model.set_rows_action(targets, a)
-                        )
+                    self._add_side_choice_actions(
+                        menu,
+                        "整理文件位置" if single else f"批量整理位置（{len(relocated):,} 项）",
+                        relocated,
+                        (
+                            (Action.ALIGN_RIGHT, f"按 {left_label} 位置整理 ②", T.ACCENT),
+                            (Action.ALIGN_LEFT, f"按 {right_label} 位置整理 ①", T.SIDE2),
+                        ),
+                        single_row, current_action, "move", 15,
+                    )
             elif ignored_rows:
                 restore_label = "恢复此项到主列表" if single else f"恢复选中项目（{len(ignored_rows):,} 项）"
                 restore_act = menu.addAction(interface_icon("restore", 15, T.ACCENT), restore_label)
@@ -1738,18 +1283,7 @@ class SyncWindow(QMainWindow):
             self._show_header_pending_menu(rows)
 
     def _show_header_pending_menu(self, rows):
-        relocated = []
-        conflicts = []
-        for row in rows:
-            if not self.model.needs_decision(row):
-                continue
-            difference = self.model.difference_at(row)
-            if difference is None:
-                continue
-            if difference.is_relocated:
-                relocated.append(row)
-            else:
-                conflicts.append(row)
+        _, _, _, conflicts, relocated = self._partition_rows(rows, pending_only=True)
         if not relocated and not conflicts:
             return
 
@@ -1846,13 +1380,7 @@ class SyncWindow(QMainWindow):
         if names[0] == names[1]:
             names = [Path(card.path_label.full_text).parent.name or card.display_name for card in cards]
         self.model.folder_headers = tuple(f"{side} {name}" for side, name in zip(("①", "②"), names))
-        self.window_state = WindowState.IDLE
-        self.plan = None
-        self.plan_applied = False
-        self.result = None
-        self.model.set_plan(None)
-        self.folder_tree.set_differences(())
-        self._reset_filters(PLAN_FILTERS)
+        self._reset_plan_state()
         if self._ready():
             message = "两个文件夹已就绪，点击下方按钮开始扫描差异。"
         elif self.left_card.folder:
@@ -1879,7 +1407,6 @@ class SyncWindow(QMainWindow):
         right = self.right_card.folder
         patterns = self.ignore_patterns
         LOG.info("扫描目录 · 文件夹 ① %s · 文件夹 ② %s · 忽略规则 %s 条", left, right, len(patterns))
-        self.window_state = WindowState.SCANNING
         self.plan = None
         self.plan_applied = False
         self.result = None
@@ -1975,7 +1502,6 @@ class SyncWindow(QMainWindow):
         self.last_operation_progress = text
 
     def _show_plan(self, plan, select_filename=None):
-        self.window_state = WindowState.REVIEWING
         self.plan = plan
         self.plan_applied = False
         self.result = None
@@ -1988,13 +1514,11 @@ class SyncWindow(QMainWindow):
         self._refresh_controls()
 
     def _scan_failed(self, error):
-        self.window_state = WindowState.IDLE
         self._set_status("请检查两处文件夹后重试。")
         self._report("扫描失败", (str(error),))
 
     def _change_filter(self):
-        checked = self.filter_group.checkedButton()
-        category = checked.property("category") if checked is not None else "all"
+        category = self._active_filter_category()
         mode_changed = (self.proxy.category == "ignored") != (category == "ignored")
         self.proxy.category = category
         if mode_changed and self.plan is not None and self.result is None:
@@ -2004,13 +1528,7 @@ class SyncWindow(QMainWindow):
         self._refresh_controls()
 
     def _clear_view(self):
-        if (
-            self.plan is not None
-            and self.result is None
-            and self.proxy.category != "ignored"
-            and self.model.ignored_count() == len(self.plan.differences)
-            and self.model.ignored_count() > 0
-        ):
+        if self._all_differences_ignored():
             self.filter_buttons["ignored"].click()
             return
         self.folder_tree.setCurrentItem(self.folder_tree.items_by_key[""])
@@ -2042,6 +1560,10 @@ class SyncWindow(QMainWindow):
                     break
         self.table.selectRow(row)
 
+    def _set_detail_heading(self, text: str, tone: str):
+        self.detail_heading.setText(text)
+        set_dynamic_property(self.detail_heading, "tone", tone)
+
     def _show_details(self):
         self._sync_session_ignore_buttons()
         self.table.viewport().update()
@@ -2050,27 +1572,18 @@ class SyncWindow(QMainWindow):
         ignored_total = self.model.ignored_count()
         show_bar = bool(rows) or (in_ignored and bool(ignored_total) and self.model.editable)
         self.detail.setVisible(show_bar)
-        is_multi = len(rows) > 1
-        if self.detail.property("multiSelect") != is_multi:
-            self.detail.setProperty("multiSelect", is_multi)
-            repolish(self.detail)
+        set_dynamic_property(self.detail, "multiSelect", len(rows) > 1)
         if not show_bar:
             return
         if not rows:
-            self.detail_heading.setText("本次忽略")
-            if self.detail_heading.property("tone") != "neutral":
-                self.detail_heading.setProperty("tone", "neutral")
-                repolish(self.detail_heading)
+            self._set_detail_heading("本次忽略", "neutral")
             self.detail_text.hide()
             self.detail_dot.hide()
             self.detail_reason.set_full_text(f"共 {ignored_total:,} 项将在本次同步中跳过，选中行可单条恢复，或点右侧全部恢复。")
             self.detail_reason.setToolTip("")
             return
         if len(rows) > 1:
-            self.detail_heading.setText(f"已选中 {len(rows):,} 行")
-            if self.detail_heading.property("tone") != "info":
-                self.detail_heading.setProperty("tone", "info")
-                repolish(self.detail_heading)
+            self._set_detail_heading(f"已选中 {len(rows):,} 行", "info")
             self.detail_text.hide()
             self.detail_dot.hide()
             if in_ignored:
@@ -2137,10 +1650,7 @@ class SyncWindow(QMainWindow):
             else:
                 reason = f"{base_desc}  ·  {entry.reason}" if entry.reason else base_desc
 
-        self.detail_heading.setText(heading)
-        if self.detail_heading.property("tone") != tone:
-            self.detail_heading.setProperty("tone", tone)
-            repolish(self.detail_heading)
+        self._set_detail_heading(heading, tone)
         left_name = Path(entry.relative_path).name
         if entry.is_relocated and entry.right_relative_path:
             right_name = Path(entry.right_relative_path).name
@@ -2406,9 +1916,7 @@ class SyncWindow(QMainWindow):
         self.setup_scan_button.setText(f"选择{missing.title}" if missing else "开始扫描差异")
         self.setup_scan_button.setIcon(self._setup_icons["folder" if missing else "scan"])
         setup_role = "primarySide2" if missing is self.right_card else "primary"
-        if self.setup_scan_button.property("role") != setup_role:
-            self.setup_scan_button.setProperty("role", setup_role)
-            repolish(self.setup_scan_button)
+        set_dynamic_property(self.setup_scan_button, "role", setup_role)
 
         self.setup_progress.setVisible(not has_plan and busy)
         self.scan_metrics.setVisible(scanning)
@@ -2427,13 +1935,7 @@ class SyncWindow(QMainWindow):
             self.empty_icon.setPixmap(self.empty_symbols["scan"])
             self._show_scan_progress()
         elif has_differences:
-            all_ignored = (
-                self.result is None
-                and self.proxy.category != "ignored"
-                and self.model.ignored_count() == len(self.plan.differences)
-                and self.model.ignored_count() > 0
-            )
-            if all_ignored:
+            if self._all_differences_ignored():
                 self.empty_icon.setPixmap(self.empty_symbols["info"])
                 self.empty_title.setText("当前差异均已本次忽略")
                 self.empty_help.set_full_text(
@@ -2493,7 +1995,6 @@ class SyncWindow(QMainWindow):
             "同步计划 · ① → ② %s · ② → ① %s · 覆盖前备份 %s · 整理位置 %s · 跳过 %s（待确认 %s）",
             to_right, to_left, overwrites, moves, len(actions) - to_right - to_left - moves, unresolved,
         )
-        self.window_state = WindowState.SYNCING
         control = SyncControl()
         self.sync_control = control
         self.sync_view = None
@@ -2528,7 +2029,6 @@ class SyncWindow(QMainWindow):
         )
         for error in result.errors:
             LOG.error("同步问题 · %s", error)
-        self.window_state = WindowState.COMPLETED
         self.plan_applied = True
         self.result = result
         skipped = sum(item.outcome == Outcome.SKIPPED for item in result.files)
@@ -2583,7 +2083,6 @@ class SyncWindow(QMainWindow):
             differences=remaining_diffs,
             identical_count=self.plan.identical_count + completed_count,
         )
-        self.window_state = WindowState.REVIEWING
         self.plan_applied = False
         self.result = None
         self.result_summary = ""
@@ -2593,9 +2092,7 @@ class SyncWindow(QMainWindow):
             self.filter_buttons["ignored"].setChecked(True)
             self.proxy.category = "ignored"
         self._sync_folder_tree_differences()
-        checked = self.filter_group.checkedButton()
-        category = checked.property("category") if checked is not None else "all"
-        self.proxy.filter_by(category, "", self.folder_tree.scope)
+        self.proxy.filter_by(self._active_filter_category(), "", self.folder_tree.scope)
         self._select_first()
         LOG.info(
             "继续处理剩余差异 · 已移出 %s 项已完成 · 剩余 %s 项（其中上次失败 %s 项）",
@@ -2604,7 +2101,6 @@ class SyncWindow(QMainWindow):
         self._refresh_controls()
 
     def _sync_failed(self, error):
-        self.window_state = WindowState.COMPLETED
         self.plan_applied = True
         self.folder_tree.set_check_counts(None)
         self._set_status("同步中断，请检查两侧文件夹并重新扫描。")
@@ -2647,11 +2143,9 @@ class SyncWindow(QMainWindow):
     def _restore_backup(self, entry):
         if self.future is not None:
             return
-        previous_state = self.window_state
         backup_dir = self.backup_dir
 
         def finished(archived):
-            self.window_state = previous_state
             LOG.info(
                 "备份还原完成 · 目标 %s%s",
                 entry.source_path,
@@ -2672,11 +2166,9 @@ class SyncWindow(QMainWindow):
             self._message(self, "还原完成", detail)
 
         def failed(error):
-            self.window_state = previous_state
             self._set_status("备份还原未完成。")
             self._report("还原失败", (str(error),))
 
-        self.window_state = WindowState.RESTORING
         self.progress.setRange(0, 0)
         self._start_operation(
             "还原",
@@ -2705,7 +2197,6 @@ class SyncWindow(QMainWindow):
             dialog.accept()
             backup_dir = self.backup_dir
             hwnd = int(self.winId()) if os.name == "nt" else 0
-            self.window_state = WindowState.CLEANING
             self.progress.setRange(0, 0)
             self._start_operation(
                 "清理备份",
@@ -2716,7 +2207,6 @@ class SyncWindow(QMainWindow):
             )
 
     def _cleanup_finished(self, count):
-        self.window_state = WindowState.COMPLETED if self.plan_applied else (WindowState.REVIEWING if self.plan else WindowState.IDLE)
         message = f"已将 {count:,} 批备份移到系统废纸篓或回收站。" if count else "当前没有已完成的可清理备份批次。"
         LOG.info("清理备份完成 · %s", message)
         if self.plan is None:
@@ -2729,7 +2219,6 @@ class SyncWindow(QMainWindow):
         self._message(self, "备份清理完成", message)
 
     def _cleanup_failed(self, error):
-        self.window_state = WindowState.COMPLETED if self.plan_applied else (WindowState.REVIEWING if self.plan else WindowState.IDLE)
         self._set_status("备份清理未完成。")
         self._report("备份清理未完成", (str(error),))
 

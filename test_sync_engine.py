@@ -1340,6 +1340,81 @@ class SyncEngineTests(unittest.TestCase):
         self.assertEqual((result.copied, result.errors), (1, ()))
         self.assertEqual((self.right / "notes.docx").read_bytes(), b"original-doc-bytes")
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS AppleDouble sidecar cleanup")
+    def test_macos_appledouble_cleanup_removes_only_provenance_and_transfer_sidecars(self):
+        ad_payload = b"\x00\x05\x16\x07\x00\x02\x00\x00" + b"Mac OS X        " + b"\x00" * 64
+        folder = self.right
+        dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # 1. Provenance-only AppleDouble sidecar is removed.
+            (folder / "doc.txt").write_bytes(b"hello")
+            (folder / "._doc.txt").write_bytes(ad_payload)
+            with mock.patch.object(sync_engine, "_list_xattrs_fd", return_value={"com.apple.provenance"}):
+                sync_engine._cleanup_appledouble_at(dfd, "doc.txt")
+            self.assertFalse((folder / "._doc.txt").exists())
+
+            # 2. AppleDouble sidecar carrying user metadata (e.g. Finder tags) is preserved.
+            (folder / "tagged.txt").write_bytes(b"hello")
+            (folder / "._tagged.txt").write_bytes(ad_payload)
+            with mock.patch.object(
+                sync_engine,
+                "_list_xattrs_fd",
+                return_value={"com.apple.provenance", "com.apple.metadata:_kMDItemUserTags"},
+            ):
+                sync_engine._cleanup_appledouble_at(dfd, "tagged.txt")
+            self.assertTrue((folder / "._tagged.txt").exists())
+
+            # 3. Ordinary user file starting with `._` (not AppleDouble magic) is never deleted.
+            (folder / "plain.txt").write_bytes(b"hello")
+            (folder / "._plain.txt").write_bytes(b"ordinary user content not appledouble")
+            with mock.patch.object(sync_engine, "_list_xattrs_fd", return_value={"com.apple.provenance"}):
+                sync_engine._cleanup_appledouble_at(dfd, "plain.txt")
+            self.assertTrue((folder / "._plain.txt").exists())
+
+            # 4. Symlink named `._link.txt` is never deleted.
+            (folder / "link.txt").write_bytes(b"hello")
+            real_ad = folder / "real_ad.bin"
+            real_ad.write_bytes(ad_payload)
+            (folder / "._link.txt").symlink_to(real_ad)
+            with mock.patch.object(sync_engine, "_list_xattrs_fd", return_value={"com.apple.provenance"}):
+                sync_engine._cleanup_appledouble_at(dfd, "link.txt")
+            self.assertTrue((folder / "._link.txt").is_symlink())
+
+            # 5. Orphaned transfer temp-dir sidecar (`._.__oneclicksync-transfer-*`) is removed when target is gone.
+            transfer_name = sync_engine._TRANSFER_PREFIX + "abc123"
+            (folder / ("._" + transfer_name)).write_bytes(ad_payload)
+            sync_engine._cleanup_appledouble_at(dfd, transfer_name, target_exists=False)
+            self.assertFalse((folder / ("._" + transfer_name)).exists())
+        finally:
+            os.close(dfd)
+
+    def test_relocate_prunes_empty_source_ancestors_and_stale_transfer_sidecars(self):
+        ad_payload = b"\x00\x05\x16\x07\x00\x02\x00\x00" + b"Mac OS X        " + b"\x00" * 64
+        self.write_file(self.left, "new_dir/sub/report.pdf", b"relocated-content-1234", BASE_TIME_NS)
+        self.write_file(self.right, "old_dir/nested/report.pdf", b"relocated-content-1234", BASE_TIME_NS)
+        # Simulate a stale orphaned `._.__oneclicksync-transfer-*` left by an older macOS run.
+        stale_sidecar = self.right / "old_dir" / "nested" / ("._" + sync_engine._TRANSFER_PREFIX + "deadbeef")
+        stale_sidecar.write_bytes(ad_payload)
+
+        # Also verify a non-empty sibling directory is NOT pruned.
+        self.write_file(self.left, "keep_parent/moved.txt", b"second-relocated-5678", BASE_TIME_NS)
+        self.write_file(self.right, "keep_old/moved.txt", b"second-relocated-5678", BASE_TIME_NS)
+        self.write_file(self.right, "keep_old/stay.txt", b"stay-here", BASE_TIME_NS)
+        self.write_file(self.left, "keep_old/stay.txt", b"stay-here", BASE_TIME_NS)
+
+        plan = scan(self.left, self.right, backup_dir=self.backup)
+        actions = {
+            d.key: (Action.ALIGN_RIGHT if d.is_relocated else Action.SKIP)
+            for d in plan.differences
+        }
+        result = apply_sync(plan, actions, self.backup)
+        self.assertEqual((result.moved, result.errors), (2, ()))
+        self.assertTrue((self.right / "new_dir" / "sub" / "report.pdf").is_file())
+        self.assertFalse((self.right / "old_dir" / "nested").exists())
+        self.assertFalse((self.right / "old_dir").exists())
+        self.assertTrue((self.right / "keep_old" / "stay.txt").is_file())
+        self.assertTrue(self.right.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

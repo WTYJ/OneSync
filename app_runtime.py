@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 import stat
 import sys
+from typing import Optional
 
 
 APP_NAME = "一键同步"
-APP_VERSION = "1.7.2"
+APP_VERSION = "1.8.0"
 APP_REPO = "WTYJ/OneSync"
 APP_REPO_URL = f"https://github.com/{APP_REPO}"
 APP_RELEASES_URL = f"{APP_REPO_URL}/releases"
@@ -22,6 +23,21 @@ def runtime_mode_label() -> str:
     if os.environ.get("ONESYNC_PORTABLE") == "1":
         return "Windows 免安装版"
     return "源码运行"
+
+
+def format_size(size: Optional[int]) -> str:
+    if size is None:
+        return "大小未知"
+    if size < 1024:
+        return f"{size:,} B"
+    value = float(size)
+    for unit in ("KB", "MB", "GB", "TB", "PB", "EB"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "EB":
+            return f"{value:.1f} {unit}"
+    return f"{value:.1f} EB"
+
+
 if sys.platform == "darwin":
     APP_DATA_DIR = Path.home() / "Library" / "Application Support" / APP_NAME
 elif os.name == "nt":

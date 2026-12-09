@@ -1,19 +1,34 @@
-"""Reusable Qt widgets and feature dialogs (logs, version restore, ignore rules, confirmations)."""
+"""Reusable Qt widgets and feature dialogs (about/updates, logs, version restore, ignore rules, confirmations)."""
 
 from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QTextCursor
+from PySide6 import __version__ as PYSIDE_VERSION
+from PySide6.QtCore import QObject, QRect, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSizePolicy, QSplitter,
+    QLabel, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSplitter,
     QSplitterHandle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from app_runtime import LOG_DIR, LOG_FILE
-from app_updater import format_size, reveal_in_file_manager
-from qt_style import IGNORE_PRESETS, RoundedDialog, T, interface_icon, repolish
+from app_runtime import (
+    APP_NAME, APP_RELEASES_URL, APP_REPO, APP_REPO_URL, APP_VERSION, LOG, LOG_DIR, LOG_FILE,
+    format_size, runtime_mode_label,
+)
+from app_updater import (
+    UpdateCancelled, apply_windows_portable_update, default_download_dir, download_asset,
+    fetch_latest_release, find_portable_launcher, format_release_notes, is_newer_version,
+    reveal_in_file_manager, select_asset,
+)
+from qt_style import (
+    IGNORE_PRESETS, RoundedDialog, T, app_icon_pixmap, interface_icon,
+    normalize_ignore_patterns, set_dynamic_property,
+)
 from sync_versions import BackupEntry, list_backup_entries, open_local_folder, open_versions_folder
 
 
@@ -38,9 +53,8 @@ def button(text, callback, role="", icon="", color="", icon_size=15):
 
 
 class OperationSignals(QObject):
-    """Thread-safe signal bridge delivering worker progress and completion to `SyncWindow`."""
+    """Thread-safe signal bridge delivering worker completion and errors to `SyncWindow`."""
 
-    progress = Signal(str)
     completed = Signal(object, object)
     failed = Signal(object)
 
@@ -200,8 +214,7 @@ class FolderCard(QFrame):
         shown = display or str(folder)
         self.display_name = Path(shown).name or shown
         self.heading.set_full_text(self.display_name)
-        self.path_label.setProperty("role", "path")
-        repolish(self.path_label)
+        set_dynamic_property(self.path_label, "role", "path")
         self.path_label.set_full_text(shown)
         self.pick_button.setText("更换")
         self._sync_cursor()
@@ -211,16 +224,13 @@ class FolderCard(QFrame):
         self.folder = None
         self.display_name = self.title
         self.heading.set_full_text("未选择文件夹")
-        self.path_label.setProperty("role", "pathEmpty")
-        repolish(self.path_label)
+        set_dynamic_property(self.path_label, "role", "pathEmpty")
         self.path_label.set_full_text("点击选择，或拖入文件夹")
         self.pick_button.setText("选择")
         self._sync_cursor()
 
     def _set_card_state(self, key, value):
-        if bool(self.property(key)) != value:
-            self.setProperty(key, value)
-            repolish(self)
+        set_dynamic_property(self, key, bool(value))
 
     def enterEvent(self, event):
         if self.pick_button.isEnabled():
@@ -593,12 +603,439 @@ class IgnoreRulesDialog(RoundedDialog):
         self.editor.setPlainText("\n".join(existing))
 
     def _save(self) -> None:
-        cleaned = []
-        seen = set()
-        for raw in self.editor.toPlainText().splitlines():
-            text = raw.strip()
-            if text and not text.startswith("#") and text not in seen:
-                seen.add(text)
-                cleaned.append(text)
-        self.result_patterns = tuple(cleaned)
+        self.result_patterns = normalize_ignore_patterns(self.editor.toPlainText().splitlines())
         self.accept()
+
+
+class _UpdateSignals(QObject):
+    """Workers retain this sender until completion, even after the dialog closes."""
+
+    check_completed = Signal(object, str)
+    download_progress = Signal(int, int)
+    download_stage = Signal(str)
+    download_completed = Signal(str, object, str)
+
+
+class AboutDialog(RoundedDialog):
+    """About dialog showing version info, GitHub update check, download, and Windows portable update."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent, f"关于{APP_NAME}")
+        self.setFixedWidth(500)
+        self._closed = False
+        self._busy = False
+        self._state = "idle"
+        self._release = None
+        self._asset = None
+        self._update_mode = "browser"
+        self._downloaded_path = None
+        self._portable_launcher = find_portable_launcher()
+        self._cancel_event = Event()
+
+        self._signals = _UpdateSignals()
+        self._signals.check_completed.connect(self._on_check_completed, Qt.ConnectionType.QueuedConnection)
+        self._signals.download_progress.connect(self._on_download_progress, Qt.ConnectionType.QueuedConnection)
+        self._signals.download_stage.connect(self._on_download_stage, Qt.ConnectionType.QueuedConnection)
+        self._signals.download_completed.connect(self._on_download_completed, Qt.ConnectionType.QueuedConnection)
+
+        self._build_content()
+        self._apply_state()
+
+    def _host_busy(self) -> bool:
+        host = self.parentWidget()
+        return bool(host is not None and getattr(host, "future", None) is not None)
+
+    def _build_content(self):
+        hero = QHBoxLayout()
+        hero.setContentsMargins(0, 2, 0, 4)
+        hero.setSpacing(14)
+
+        icon = label()
+        icon.setPixmap(app_icon_pixmap(52, 2.0, inset=0))
+        icon.setFixedSize(52, 52)
+        hero.addWidget(icon, alignment=Qt.AlignmentFlag.AlignTop)
+
+        info = QVBoxLayout()
+        info.setContentsMargins(0, 0, 0, 0)
+        info.setSpacing(4)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        title_row.addWidget(label(f"OneSync（{APP_NAME}）", "dialogTitle"))
+        title_row.addWidget(label(f"v{APP_VERSION}", "preview"), alignment=Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(label(runtime_mode_label(), "version"), alignment=Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        info.addLayout(title_row)
+
+        desc = label("轻量、安全的跨平台本地文件夹双向同步工具（不传播删除 · 覆盖前自动备份）。", "muted")
+        desc.setWordWrap(True)
+        info.addWidget(desc)
+
+        py_ver = sys.version.split()[0]
+        info.addWidget(label(f"Python {py_ver}  ·  PySide6 {PYSIDE_VERSION}  ·  MIT License", "quiet"))
+        hero.addLayout(info, 1)
+        self.body.addLayout(hero)
+
+        card = QFrame()
+        card.setProperty("role", "updateCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
+        self.status_badge = label("版本更新", "detailBadge")
+        self.status_badge.setProperty("tone", "neutral")
+        top.addWidget(self.status_badge)
+        self.status_title = SingleLineLabel("检查 GitHub 最新正式版本", "heading", elide=Qt.TextElideMode.ElideRight)
+        top.addWidget(self.status_title, 1)
+        self.check_button = button("检查更新", self.start_check, "scan", "refresh", T.ACCENT_TEXT, 14)
+        self.check_button.setFixedHeight(30)
+        top.addWidget(self.check_button)
+        card_layout.addLayout(top)
+
+        self.status_detail = SingleLineLabel(
+            f"当前版本 v{APP_VERSION}  ·  发布仓库：{APP_REPO}", "quiet", elide=Qt.TextElideMode.ElideMiddle,
+        )
+        card_layout.addWidget(self.status_detail)
+
+        self.notes_box = QPlainTextEdit(readOnly=True)
+        self.notes_box.setMaximumHeight(112)
+        self.notes_box.hide()
+        card_layout.addWidget(self.notes_box)
+
+        self.progress_bar = QProgressBar(minimum=0, maximum=0, textVisible=False)
+        self.progress_bar.setFixedHeight(6)
+        self.progress_bar.hide()
+        card_layout.addWidget(self.progress_bar)
+
+        self.progress_label = SingleLineLabel("", "quiet", elide=Qt.TextElideMode.ElideRight)
+        self.progress_label.hide()
+        card_layout.addWidget(self.progress_label)
+
+        self.action_row = QWidget()
+        actions = QHBoxLayout(self.action_row)
+        actions.setContentsMargins(0, 2, 0, 0)
+        actions.setSpacing(8)
+        self.primary_action_button = button("", self._run_primary_action, "primary", "download", "#FFFFFF", 14)
+        self.primary_action_button.setFixedHeight(34)
+        actions.addWidget(self.primary_action_button)
+
+        self.secondary_action_button = button("前往发布页", self._open_release_page, "", "external", T.INK_SECONDARY, 14)
+        self.secondary_action_button.setFixedHeight(34)
+        actions.addWidget(self.secondary_action_button)
+        actions.addStretch(1)
+        self.action_row.hide()
+        card_layout.addWidget(self.action_row)
+
+        self.body.addWidget(card)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 4, 0, 0)
+        footer.setSpacing(8)
+        self.repo_button = button("GitHub 主页", lambda: self._open_url(APP_REPO_URL), "", "external", T.INK_SECONDARY, 14)
+        self.releases_button = button("发布页面", lambda: self._open_url(APP_RELEASES_URL), "", "external", T.INK_SECONDARY, 14)
+        self.close_button = button("关闭", self.accept)
+        for ctrl in (self.repo_button, self.releases_button, self.close_button):
+            ctrl.setFixedHeight(34)
+        footer.addWidget(self.repo_button)
+        footer.addWidget(self.releases_button)
+        footer.addStretch(1)
+        footer.addWidget(self.close_button)
+        self.body.addLayout(footer)
+
+    def _set_badge(self, text: str, tone: str) -> None:
+        self.status_badge.setText(text)
+        set_dynamic_property(self.status_badge, "tone", tone)
+
+    def _set_primary_style(self, text: str, role: str, icon_name: str = "") -> None:
+        self.primary_action_button.setText(text)
+        set_dynamic_property(self.primary_action_button, "role", role)
+        if icon_name:
+            color = "#FFFFFF" if role == "primary" else T.INK_SECONDARY
+            self.primary_action_button.setIcon(interface_icon(icon_name, 14, color))
+            self.primary_action_button.setIconSize(QSize(14, 14))
+        else:
+            self.primary_action_button.setIcon(QIcon())
+
+    def _can_apply_portable_update(self) -> bool:
+        return (
+            self._update_mode == "windows_portable_update" and self._portable_launcher is not None
+            and self._asset is not None and self._asset.has_valid_sha256
+        )
+
+    def _apply_state(self) -> None:
+        self.check_button.setEnabled(not self._busy)
+        self.notes_box.hide()
+        self.progress_bar.hide()
+        self.progress_label.hide()
+        self.action_row.hide()
+        self.primary_action_button.show()
+        self.primary_action_button.setEnabled(True)
+        self.secondary_action_button.show()
+
+        if self._state == "idle":
+            self._set_badge("版本更新", "neutral")
+            self.status_title.set_full_text("点击检查 GitHub 最新正式版本")
+            self.status_detail.set_full_text(f"当前版本 v{APP_VERSION}  ·  发布仓库：{APP_REPO}")
+            self.check_button.setText("检查更新")
+        elif self._state == "checking":
+            self._set_badge("检查中", "info")
+            self.status_title.set_full_text("正在连接 GitHub 获取最新版本…")
+            self.status_detail.set_full_text(f"正在查询 {APP_REPO} 的最新 Release")
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.show()
+        elif self._state == "up_to_date" and self._release is not None:
+            self._set_badge("已是最新", "success")
+            self.status_title.set_full_text(f"当前已是最新版本（v{APP_VERSION}）")
+            published = f" · 发布于 {self._release.published_at}" if self._release.published_at else ""
+            self.status_detail.set_full_text(f"GitHub 最新版本：{self._release.tag_name}{published}")
+            self.check_button.setText("重新检查")
+        elif self._state == "available" and self._release is not None:
+            self._set_badge("有新版本", "info")
+            self.status_title.set_full_text(f"发现新版本 v{self._release.version}")
+            parts = []
+            if self._release.published_at:
+                parts.append(f"发布于 {self._release.published_at}")
+            if self._asset is not None:
+                parts.append(f"{self._asset.name} ({format_size(self._asset.size)})")
+            else:
+                parts.append("请前往 GitHub 发布页选择对应平台安装包")
+            self.status_detail.set_full_text("  ·  ".join(parts))
+            self.check_button.setText("重新检查")
+            cleaned = format_release_notes(self._release.notes)
+            if cleaned:
+                self.notes_box.setPlainText(cleaned)
+                self.notes_box.show()
+            self.action_row.show()
+            if self._can_apply_portable_update():
+                self._set_primary_style(f"下载并更新 ({format_size(self._asset.size)})", "primary", "download")
+                if self._host_busy():
+                    self.primary_action_button.setEnabled(False)
+                    self.primary_action_button.setToolTip("请等待当前扫描或同步完成后再应用更新")
+                else:
+                    self.primary_action_button.setToolTip("")
+            elif self._asset is not None:
+                self._set_primary_style(f"下载新版本 ({format_size(self._asset.size)})", "primary", "download")
+            else:
+                self._set_primary_style("前往发布页下载", "primary", "external")
+                self.secondary_action_button.hide()
+        elif self._state == "downloading":
+            self._set_badge("下载中", "info")
+            self.status_title.set_full_text(
+                f"正在下载 {self._asset.name}…" if self._asset else "正在下载更新…"
+            )
+            self.progress_bar.show()
+            self.progress_label.show()
+            self.action_row.show()
+            self._set_primary_style("取消下载", "")
+            self.secondary_action_button.hide()
+        elif self._state == "downloaded" and self._release is not None:
+            self._set_badge("下载完成", "success")
+            verified = " · SHA-256 校验通过" if (self._asset and self._asset.sha256) else ""
+            self.status_title.set_full_text(f"已下载 v{self._release.version}{verified}")
+            self.status_detail.set_full_text(str(self._downloaded_path))
+            self.check_button.setText("重新检查")
+            self.action_row.show()
+            reveal_label = "在访达中显示" if sys.platform == "darwin" else "打开所在文件夹"
+            self._set_primary_style(reveal_label, "primary", "folder_open")
+        elif self._state == "applied" and self._release is not None:
+            self._set_badge("更新就绪", "success")
+            self.status_title.set_full_text(f"已安装 v{self._release.version}，重启软件后生效")
+            self.status_detail.set_full_text("已原子写入免安装程序目录，现有运行环境与配置不受影响。")
+            self.check_button.setText("重新检查")
+            self.action_row.show()
+            self._set_primary_style("立即重启生效", "primary", "refresh")
+            if self._host_busy():
+                self.primary_action_button.setEnabled(False)
+                self.primary_action_button.setToolTip("请等待当前扫描或同步完成后再重启")
+            self.secondary_action_button.hide()
+        elif self._state == "error":
+            self._set_badge("操作失败", "danger")
+            self.check_button.setText("重试")
+            self.action_row.show()
+            self.primary_action_button.hide()
+            self.secondary_action_button.show()
+
+        self.adjustSize()
+
+    def start_check(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self._state = "checking"
+        self._apply_state()
+        signals = self._signals
+
+        def worker():
+            try:
+                release = fetch_latest_release()
+            except Exception as error:
+                LOG.warning("检查更新失败 · %s", error)
+                signals.check_completed.emit(None, str(error))
+            else:
+                LOG.info("检查更新完成 · 最新版本 %s（当前 %s）", release.version, APP_VERSION)
+                signals.check_completed.emit(release, "")
+
+        Thread(target=worker, daemon=True).start()
+
+    def _on_check_completed(self, release, error: str) -> None:
+        if self._closed:
+            return
+        self._busy = False
+        if error or release is None:
+            self._state = "error"
+            self.status_title.set_full_text("检查更新失败")
+            self.status_detail.set_full_text(error or "无法获取最新版本信息。")
+            self._apply_state()
+            return
+
+        self._release = release
+        self._downloaded_path = None
+        if is_newer_version(release.version, APP_VERSION):
+            self._asset, self._update_mode = select_asset(release)
+            self._state = "available"
+        else:
+            self._asset, self._update_mode = None, "browser"
+            self._state = "up_to_date"
+        self._apply_state()
+
+    def _run_primary_action(self) -> None:
+        if self._state == "downloading":
+            self._cancel_event.set()
+            self.primary_action_button.setEnabled(False)
+            self.progress_label.set_full_text("正在取消下载…")
+            return
+        if self._state == "downloaded" and self._downloaded_path is not None:
+            try:
+                reveal_in_file_manager(self._downloaded_path)
+            except Exception:
+                self._open_url(QUrl.fromLocalFile(str(self._downloaded_path.parent)).toString())
+            return
+        if self._state == "applied":
+            if self._host_busy():
+                return
+            launcher = self._portable_launcher
+            self.accept()
+            host = self.parentWidget()
+            if host is not None and host.close() and launcher is not None and launcher.is_file():
+                try:
+                    subprocess.Popen([str(launcher)], cwd=str(launcher.parent))
+                except OSError as error:
+                    LOG.warning("自动重启免安装版失败 · %s", error)
+            return
+        if self._state != "available":
+            return
+        if self._asset is None:
+            self._open_release_page()
+            return
+        self._start_download()
+
+    def _start_download(self) -> None:
+        if self._busy or self._asset is None:
+            return
+        if self._can_apply_portable_update() and self._host_busy():
+            return
+        self._busy = True
+        self._cancel_event = Event()
+        self._state = "downloading"
+        self.progress_bar.setRange(0, 1000 if self._asset.size else 0)
+        self.progress_bar.setValue(0)
+        self.progress_label.set_full_text("正在连接下载服务器…")
+        self.primary_action_button.setEnabled(True)
+        self._apply_state()
+
+        asset = self._asset
+        apply_in_place = self._can_apply_portable_update()
+        launcher = self._portable_launcher
+        cancel_event = self._cancel_event
+        signals = self._signals
+        version = self._release.version if self._release else ""
+
+        def report(done: int, total: int) -> None:
+            signals.download_progress.emit(done, total)
+
+        def worker():
+            try:
+                if apply_in_place and launcher is not None:
+                    with TemporaryDirectory(prefix="onesync-update-") as tmp:
+                        zip_path = download_asset(asset, Path(tmp), progress=report, cancel_event=cancel_event)
+                        signals.download_stage.emit("正在校验并原子写入程序更新…")
+                        if cancel_event.is_set():
+                            raise UpdateCancelled("下载已取消。")
+                        apply_windows_portable_update(zip_path, launcher, expected_sha256=asset.sha256)
+                    LOG.info("免安装版应用内更新完成 · 版本 %s", version)
+                    signals.download_completed.emit("applied", None, "")
+                else:
+                    dest_dir = default_download_dir()
+                    saved = download_asset(asset, dest_dir, progress=report, cancel_event=cancel_event)
+                    LOG.info("新版本下载完成 · %s", saved)
+                    signals.download_completed.emit("downloaded", saved, "")
+            except UpdateCancelled:
+                signals.download_completed.emit("cancelled", None, "")
+            except Exception as error:
+                LOG.warning("更新下载失败 · %s", error)
+                signals.download_completed.emit("error", None, str(error))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _on_download_progress(self, done: int, total: int) -> None:
+        if self._closed or self._state != "downloading":
+            return
+        if total > 0:
+            fraction = min(1.0, done / total)
+            self.progress_bar.setRange(0, 1000)
+            self.progress_bar.setValue(int(fraction * 1000))
+            self.progress_label.set_full_text(
+                f"已下载 {format_size(done)} / {format_size(total)}（{int(fraction * 100)}%）"
+            )
+        else:
+            self.progress_bar.setRange(0, 0)
+            self.progress_label.set_full_text(f"已下载 {format_size(done)}")
+
+    def _on_download_stage(self, message: str) -> None:
+        if self._closed or self._state != "downloading":
+            return
+        self._set_badge("正在更新", "info")
+        self.progress_bar.setRange(0, 0)
+        self.progress_label.set_full_text(message)
+        self.primary_action_button.setEnabled(False)
+
+    def _on_download_completed(self, outcome: str, path, error: str) -> None:
+        if self._closed:
+            return
+        self._busy = False
+        self.primary_action_button.setEnabled(True)
+        if outcome == "cancelled":
+            self._state = "available"
+        elif outcome == "downloaded":
+            self._downloaded_path = path
+            self._state = "downloaded"
+        elif outcome == "applied":
+            self._state = "applied"
+        else:
+            self._state = "error"
+            self.status_title.set_full_text("下载或更新失败")
+            self.status_detail.set_full_text(error or "请重试或前往 GitHub 发布页手动下载。")
+        self._apply_state()
+
+    def _open_release_page(self) -> None:
+        self._open_url(self._release.html_url if self._release is not None else APP_RELEASES_URL)
+
+    @staticmethod
+    def _open_url(url: str) -> None:
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _stop_workers(self) -> None:
+        self._closed = True
+        self._cancel_event.set()
+
+    def done(self, result: int) -> None:
+        self._stop_workers()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._stop_workers()
+        super().closeEvent(event)

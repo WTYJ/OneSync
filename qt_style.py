@@ -50,7 +50,6 @@ class Theme:
     ACCENT_TEXT: str
     SELECTION_BG: str
     ROW_SELECT_BG: str
-    ROW_SELECT_BAR: str
     COUNT_BG: str
     COUNT_FG: str
     COUNT_SELECTED_BG: str
@@ -136,7 +135,6 @@ LIGHT_THEME = Theme(
     ACCENT_TEXT="#1D4ED8",
     SELECTION_BG="#EEF4FF",
     ROW_SELECT_BG="#EEF2F6",
-    ROW_SELECT_BAR="#64748B",
     COUNT_BG="#E2E8F0",
     COUNT_FG="#475569",
     COUNT_SELECTED_BG="#DBEAFE",
@@ -223,7 +221,6 @@ DARK_THEME = Theme(
     ACCENT_TEXT="#60A5FA",
     SELECTION_BG="#1A2B48",
     ROW_SELECT_BG="#202B3D",
-    ROW_SELECT_BAR="#94A3B8",
     COUNT_BG="#243146",
     COUNT_FG="#CBD5E1",
     COUNT_SELECTED_BG="#1E3A6E",
@@ -364,21 +361,7 @@ def clear_recent_pairs() -> None:
     _write_settings({"recent_pairs": []})
 
 
-def load_ignore_patterns() -> tuple[str, ...]:
-    raw = _read_settings().get("ignore_patterns")
-    if not isinstance(raw, list):
-        return ()
-    cleaned = []
-    seen = set()
-    for item in raw:
-        text = str(item).strip()
-        if text and not text.startswith("#") and text not in seen:
-            seen.add(text)
-            cleaned.append(text)
-    return tuple(cleaned)
-
-
-def save_ignore_patterns(patterns) -> None:
+def normalize_ignore_patterns(patterns) -> tuple[str, ...]:
     cleaned = []
     seen = set()
     for item in patterns or ():
@@ -386,15 +369,16 @@ def save_ignore_patterns(patterns) -> None:
         if text and not text.startswith("#") and text not in seen:
             seen.add(text)
             cleaned.append(text)
-    _write_settings({"ignore_patterns": cleaned})
+    return tuple(cleaned)
 
 
-def resolve_dark_mode(app: QApplication, mode: str) -> bool:
-    if mode == "dark":
-        return True
-    if mode == "light":
-        return False
-    return app.styleHints().colorScheme() == Qt.ColorScheme.Dark
+def load_ignore_patterns() -> tuple[str, ...]:
+    raw = _read_settings().get("ignore_patterns")
+    return normalize_ignore_patterns(raw) if isinstance(raw, list) else ()
+
+
+def save_ignore_patterns(patterns) -> None:
+    _write_settings({"ignore_patterns": list(normalize_ignore_patterns(patterns))})
 
 
 def apply_theme(app: QApplication, mode: str = "system") -> bool:
@@ -441,6 +425,15 @@ def repolish(widget) -> None:
     widget.update()
 
 
+def set_dynamic_property(widget, name: str, value) -> bool:
+    """Update a QSS dynamic property and repolish only when the value actually changed."""
+    if widget.property(name) == value:
+        return False
+    widget.setProperty(name, value)
+    repolish(widget)
+    return True
+
+
 class ButtonFocusFilter(QObject):
     """Show button focus rings only during keyboard navigation."""
 
@@ -465,10 +458,8 @@ class ButtonFocusFilter(QObject):
 
     @staticmethod
     def _set_ring(widget, visible):
-        if not isinstance(widget, QPushButton) or bool(widget.property("keyboardFocus")) == visible:
-            return
-        widget.setProperty("keyboardFocus", visible)
-        repolish(widget)
+        if isinstance(widget, QPushButton):
+            set_dynamic_property(widget, "keyboardFocus", bool(visible))
 
 
 class RoundedMenu(QMenu):

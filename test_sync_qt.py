@@ -488,12 +488,14 @@ class SyncQtTests(unittest.TestCase):
             dialog.start_check()
             dialog.reject()
 
-        with mock.patch.object(sync_qt, "Thread") as thread:
+        import qt_dialogs
+
+        with mock.patch.object(qt_dialogs, "Thread") as thread:
             QTimer.singleShot(0, start_and_close)
             window._show_about()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.assertEqual(window.findChildren(sync_qt.AboutDialog), [])
-        with mock.patch.object(sync_qt, "fetch_latest_release", side_effect=OSError("offline")):
+        with mock.patch.object(qt_dialogs, "fetch_latest_release", side_effect=OSError("offline")):
             thread.call_args.kwargs["target"]()
         QApplication.processEvents()
 
@@ -692,7 +694,9 @@ class SyncQtTests(unittest.TestCase):
             app_runtime._LOGGING_CONFIGURED = original_configured
 
     def test_about_dialog_update_states_and_windows_portable_flow(self):
+        import app_runtime
         import app_updater
+        import qt_dialogs
         import sync_qt
 
         window = sync_qt.SyncWindow(backup_dir=self.base / "backups")
@@ -709,7 +713,7 @@ class SyncQtTests(unittest.TestCase):
         # Up-to-date release transitions cleanly to "up_to_date".
         same_release = app_updater.ReleaseInfo(
             version=sync_qt.APP_VERSION, tag_name=f"v{sync_qt.APP_VERSION}", title=f"OneSync v{sync_qt.APP_VERSION}",
-            notes="", published_at="2026-11-28", html_url=sync_qt.APP_RELEASES_URL, assets=(),
+            notes="", published_at="2026-11-28", html_url=app_runtime.APP_RELEASES_URL, assets=(),
         )
         dialog._on_check_completed(same_release, "")
         self.assertEqual(dialog._state, "up_to_date")
@@ -738,7 +742,7 @@ class SyncQtTests(unittest.TestCase):
                 ),
             ),
         )
-        with mock.patch.object(sync_qt, "select_asset", return_value=(newer.assets[0], "download")):
+        with mock.patch.object(qt_dialogs, "select_asset", return_value=(newer.assets[0], "download")):
             dialog._on_check_completed(newer, "")
         self.assertEqual(dialog._state, "available")
         self.assertTrue(dialog.notes_box.isVisible())
@@ -753,7 +757,7 @@ class SyncQtTests(unittest.TestCase):
 
         # Windows portable update mode shows "下载并更新" and transitions cleanly to "applied".
         dialog._portable_launcher = self.base / "一键同步.exe"
-        with mock.patch.object(sync_qt, "select_asset", return_value=(newer.assets[1], "windows_portable_update")):
+        with mock.patch.object(qt_dialogs, "select_asset", return_value=(newer.assets[1], "windows_portable_update")):
             dialog._on_check_completed(newer, "")
         self.assertIn("下载并更新", dialog.primary_action_button.text())
         dialog._on_download_completed("applied", None, "")

@@ -89,19 +89,6 @@ def is_newer_version(candidate: str, current: str = APP_VERSION) -> bool:
     return curr_pre and not cand_pre
 
 
-def format_size(size: Optional[int]) -> str:
-    if size is None:
-        return "大小未知"
-    if size < 1024:
-        return f"{size:,} B"
-    value = float(size)
-    for unit in ("KB", "MB", "GB"):
-        value /= 1024.0
-        if value < 1024.0 or unit == "GB":
-            return f"{value:.1f} {unit}"
-    return f"{value:.1f} GB"
-
-
 def format_release_notes(markdown: str) -> str:
     """Keep the human-readable release summary while stripping boilerplate tables and checksums."""
     lines = []
