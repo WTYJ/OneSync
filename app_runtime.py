@@ -10,7 +10,7 @@ from typing import Optional
 
 
 APP_NAME = "一键同步"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 APP_REPO = "WTYJ/OneSync"
 APP_REPO_URL = f"https://github.com/{APP_REPO}"
 APP_RELEASES_URL = f"{APP_REPO_URL}/releases"

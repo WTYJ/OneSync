@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import hashlib
+from html.parser import HTMLParser
 from io import BytesIO
 import json
 import os
@@ -16,6 +17,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Callable, Optional
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote, unquote
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
 
@@ -154,8 +156,152 @@ def parse_release_payload(payload: dict) -> ReleaseInfo:
     )
 
 
+class _HtmlNotesExtractor(HTMLParser):
+    """Extract readable plain text from GitHub's rendered markdown-body HTML."""
+
+    _BLOCK_TAGS = frozenset({"p", "div", "br", "h1", "h2", "h3", "h4", "li", "tr", "pre"})
+
+    def __init__(self):
+        super().__init__()
+        self._parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "h2":
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if tag in self._BLOCK_TAGS and self._parts and not self._parts[-1].endswith("\n"):
+            self._parts.append("\n")
+        if tag == "li":
+            self._parts.append("- ")
+
+    def handle_endtag(self, tag):
+        if tag == "h2" and self._skip_depth:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth:
+            return
+        if tag in self._BLOCK_TAGS and self._parts and not self._parts[-1].endswith("\n"):
+            self._parts.append("\n")
+
+    def handle_data(self, data):
+        if self._skip_depth:
+            return
+        text = data.replace("\r", "")
+        if text:
+            self._parts.append(text)
+
+    def text(self) -> str:
+        lines = []
+        for raw in "".join(self._parts).splitlines():
+            cleaned = " ".join(raw.split())
+            if cleaned.startswith("附件说明") or cleaned.startswith("SHA-256"):
+                break
+            if cleaned:
+                lines.append(cleaned)
+        return "\n".join(lines)
+
+
+def _extract_web_release_notes(html: str) -> tuple[str, str, dict[str, str]]:
+    """Return `(published_at, notes, fallback_digests)` from a GitHub Release tag page."""
+    date_match = re.search(r'<relative-time\b[^>]*datetime="([^"]+)"', html)
+    published_at = date_match.group(1)[:10] if date_match else ""
+    body_match = re.search(r'<div\b[^>]*class="[^"]*\bmarkdown-body\b[^"]*"[^>]*>(.*?)</div>', html, re.S)
+    notes = ""
+    fallback_digests: dict[str, str] = {}
+    if body_match:
+        body_html = body_match.group(1)
+        extractor = _HtmlNotesExtractor()
+        extractor.feed(body_html)
+        notes = extractor.text()
+        plain = re.sub(r"<[^>]+>", " ", body_html)
+        fallback_digests = _body_checksums(plain)
+    return published_at, notes, fallback_digests
+
+
+def _fetch_latest_release_web(repo: str, *, timeout: float, context) -> ReleaseInfo:
+    """Fallback to GitHub web release endpoints when `api.github.com` is rate-limited (403/429)."""
+    headers = {"User-Agent": f"OneSync/{APP_VERSION}"}
+    latest_req = Request(
+        f"https://github.com/{repo}/releases/latest",
+        headers={**headers, "Accept": "application/json"},
+    )
+    with urlopen(latest_req, timeout=timeout, context=context) as response:
+        final_url = response.geturl()
+        raw = response.read().decode("utf-8", "replace")
+    tag = ""
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            tag = str(data.get("tag_name") or "").strip()
+    except ValueError:
+        pass
+    if not tag:
+        tag_match = re.search(r"/releases/tag/([^/?#]+)", final_url)
+        if tag_match:
+            tag = unquote(tag_match.group(1)).strip()
+    if not tag:
+        raise ValueError("无法从 GitHub 发布页解析最新版本号。")
+
+    quoted_tag = quote(tag, safe="")
+    html_url = f"https://github.com/{repo}/releases/tag/{quoted_tag}"
+    published_at, notes, fallback_digests = "", "", {}
+    try:
+        tag_req = Request(html_url, headers={**headers, "Accept": "text/html"})
+        with urlopen(tag_req, timeout=timeout, context=context) as response:
+            published_at, notes, fallback_digests = _extract_web_release_notes(
+                response.read().decode("utf-8", "replace")
+            )
+    except OSError:
+        pass
+
+    assets_req = Request(
+        f"https://github.com/{repo}/releases/expanded_assets/{quoted_tag}",
+        headers={**headers, "Accept": "text/html"},
+    )
+    assets: list[ReleaseAsset] = []
+    seen_names: set[str] = set()
+    try:
+        with urlopen(assets_req, timeout=timeout, context=context) as response:
+            assets_html = response.read().decode("utf-8", "replace")
+    except OSError:
+        assets_html = ""
+    download_re = re.compile(rf'href="(/{re.escape(repo)}/releases/download/[^"]+)"', re.I)
+    for block in re.findall(r"<li\b[^>]*>(.*?)</li>", assets_html, re.S):
+        href_match = download_re.search(block)
+        if not href_match:
+            continue
+        href = href_match.group(1)
+        name = unquote(href.rsplit("/", 1)[-1]).strip()
+        if not name or name in seen_names:
+            continue
+        seen_names.add(name)
+        sha_match = re.search(r"sha256:([0-9a-fA-F]{64})", block)
+        sha256 = sha_match.group(1).lower() if sha_match else fallback_digests.get(name, "")
+        assets.append(
+            ReleaseAsset(
+                name=name,
+                download_url=f"https://github.com{href}",
+                size=None,
+                sha256=sha256,
+            )
+        )
+
+    return ReleaseInfo(
+        version=tag.lstrip("vV"),
+        tag_name=tag,
+        title=f"OneSync {tag}",
+        notes=notes,
+        published_at=published_at,
+        html_url=html_url,
+        assets=tuple(assets),
+    )
+
+
 def fetch_latest_release(repo: str = APP_REPO, *, timeout: float = 15.0) -> ReleaseInfo:
-    """Query the GitHub Releases API for the latest published release."""
+    """Query the GitHub Releases API, falling back to web release endpoints on API rate limits."""
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     request = Request(
         url,
@@ -171,7 +317,10 @@ def fetch_latest_release(repo: str = APP_REPO, *, timeout: float = 15.0) -> Rele
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
         if error.code in (403, 429):
-            raise OSError("GitHub 接口请求受限，请稍后再试或直接前往发布页查看。") from error
+            try:
+                return _fetch_latest_release_web(repo, timeout=timeout, context=context)
+            except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+                raise OSError("GitHub 接口请求受限，请稍后再试或直接前往发布页查看。") from error
         if error.code == 404:
             raise OSError("未在 GitHub 仓库找到已发布的正式版本。") from error
         raise OSError(f"检查更新失败（HTTP {error.code}），请稍后重试。") from error

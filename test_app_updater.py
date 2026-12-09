@@ -16,10 +16,14 @@ import app_updater
 
 
 class _FakeResponse:
-    def __init__(self, payload: bytes, *, headers=None, on_read=None):
+    def __init__(self, payload: bytes, *, headers=None, on_read=None, url: str = ""):
         self._stream = BytesIO(payload)
         self.headers = headers if headers is not None else {"Content-Length": str(len(payload))}
         self._on_read = on_read
+        self._url = url
+
+    def geturl(self):
+        return self._url
 
     def read(self, size=-1):
         if self._on_read is not None:
@@ -290,6 +294,57 @@ class AppUpdaterTests(unittest.TestCase):
             app_updater.apply_windows_portable_update(update_zip, launcher, expected_sha256=digest)
             output = subprocess.check_output([sys.executable, "-B", str(app_dir / "sync_qt.py")], text=True)
             self.assertEqual(output.strip(), "isolated")
+
+    def test_fetch_latest_release_falls_back_to_web_on_api_rate_limit(self):
+        from urllib.error import HTTPError
+
+        sha_win = "c" * 64
+        sha_mac = "d" * 64
+        tag_html = (
+            '<html><body>'
+            '<relative-time datetime="2026-12-09T05:39:18Z"></relative-time>'
+            '<div class="markdown-body my-3">'
+            '<h2>OneSync v1.8.0</h2>'
+            '<p>修复问题并优化关于页。</p>'
+            '<h3>附件说明</h3><p>table</p>'
+            f'<pre>{sha_mac}  OneSync-1.8.0-macOS-arm64.zip</pre>'
+            '</div></body></html>'
+        ).encode("utf-8")
+        assets_html = (
+            '<ul>'
+            f'<li><a href="/WTYJ/OneSync/releases/download/v1.8.0/OneSync-1.8.0-Windows-x64-update.zip">win</a>'
+            f'<span>sha256:{sha_win}</span></li>'
+            '<li><a href="/WTYJ/OneSync/releases/download/v1.8.0/OneSync-1.8.0-macOS-arm64.zip">mac</a></li>'
+            '</ul>'
+        ).encode("utf-8")
+
+        def fake_urlopen(req, timeout=15.0, context=None):
+            url = req.full_url
+            if url.startswith("https://api.github.com/"):
+                raise HTTPError(url, 403, "rate limit exceeded", {}, None)
+            if url.endswith("/releases/latest"):
+                return _FakeResponse(
+                    b'{"tag_name":"v1.8.0"}',
+                    url="https://github.com/WTYJ/OneSync/releases/tag/v1.8.0",
+                )
+            if "/releases/tag/" in url:
+                return _FakeResponse(tag_html, url=url)
+            if "/releases/expanded_assets/" in url:
+                return _FakeResponse(assets_html, url=url)
+            raise AssertionError(f"unexpected url: {url}")
+
+        with mock.patch.object(app_updater, "urlopen", side_effect=fake_urlopen):
+            release = app_updater.fetch_latest_release("WTYJ/OneSync")
+        self.assertEqual(release.version, "1.8.0")
+        self.assertEqual(release.published_at, "2026-12-09")
+        self.assertIn("修复问题并优化关于页", release.notes)
+        self.assertNotIn("OneSync v1.8.0", release.notes)
+        self.assertNotIn("附件说明", release.notes)
+        by_name = {a.name: a for a in release.assets}
+        self.assertEqual(by_name["OneSync-1.8.0-Windows-x64-update.zip"].sha256, sha_win)
+        self.assertEqual(by_name["OneSync-1.8.0-macOS-arm64.zip"].sha256, sha_mac)
+        asset, mode = app_updater.select_asset(release, platform_name="win32", portable=True, machine="AMD64")
+        self.assertEqual((asset.name, mode), ("OneSync-1.8.0-Windows-x64-update.zip", "windows_portable_update"))
 
 
 if __name__ == "__main__":

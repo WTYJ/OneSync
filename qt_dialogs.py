@@ -7,7 +7,6 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from typing import Callable, Optional
 
-from PySide6 import __version__ as PYSIDE_VERSION
 from PySide6.QtCore import QObject, QRect, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QTextCursor
 from PySide6.QtWidgets import (
@@ -17,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from app_runtime import (
-    APP_NAME, APP_RELEASES_URL, APP_REPO, APP_REPO_URL, APP_VERSION, LOG, LOG_DIR, LOG_FILE,
+    APP_NAME, APP_RELEASES_URL, APP_REPO_URL, APP_VERSION, LOG, LOG_DIR, LOG_FILE,
     format_size, runtime_mode_label,
 )
 from app_updater import (
@@ -617,11 +616,11 @@ class _UpdateSignals(QObject):
 
 
 class AboutDialog(RoundedDialog):
-    """About dialog showing version info, GitHub update check, download, and Windows portable update."""
+    """Compact About dialog with version identity, update check, download, and Windows portable update."""
 
     def __init__(self, parent=None):
         super().__init__(parent, f"关于{APP_NAME}")
-        self.setFixedWidth(500)
+        self.setFixedWidth(430)
         self._closed = False
         self._busy = False
         self._state = "idle"
@@ -648,32 +647,27 @@ class AboutDialog(RoundedDialog):
     def _build_content(self):
         hero = QHBoxLayout()
         hero.setContentsMargins(0, 2, 0, 4)
-        hero.setSpacing(14)
+        hero.setSpacing(12)
 
         icon = label()
-        icon.setPixmap(app_icon_pixmap(52, 2.0, inset=0))
-        icon.setFixedSize(52, 52)
-        hero.addWidget(icon, alignment=Qt.AlignmentFlag.AlignTop)
+        icon.setPixmap(app_icon_pixmap(44, 2.0, inset=0))
+        icon.setFixedSize(44, 44)
+        hero.addWidget(icon, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         info = QVBoxLayout()
         info.setContentsMargins(0, 0, 0, 0)
-        info.setSpacing(4)
+        info.setSpacing(3)
 
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
         title_row.setSpacing(8)
-        title_row.addWidget(label(f"OneSync（{APP_NAME}）", "dialogTitle"))
+        title_row.addWidget(label(APP_NAME, "dialogTitle"))
         title_row.addWidget(label(f"v{APP_VERSION}", "preview"), alignment=Qt.AlignmentFlag.AlignVCenter)
         title_row.addWidget(label(runtime_mode_label(), "version"), alignment=Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
         info.addLayout(title_row)
 
-        desc = label("轻量、安全的跨平台本地文件夹双向同步工具（不传播删除 · 覆盖前自动备份）。", "muted")
-        desc.setWordWrap(True)
-        info.addWidget(desc)
-
-        py_ver = sys.version.split()[0]
-        info.addWidget(label(f"Python {py_ver}  ·  PySide6 {PYSIDE_VERSION}  ·  MIT License", "quiet"))
+        info.addWidget(label("本地文件夹双向同步工具", "muted"))
         hero.addLayout(info, 1)
         self.body.addLayout(hero)
 
@@ -686,23 +680,22 @@ class AboutDialog(RoundedDialog):
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(8)
-        self.status_badge = label("版本更新", "detailBadge")
+        self.status_badge = label("更新", "detailBadge")
         self.status_badge.setProperty("tone", "neutral")
         top.addWidget(self.status_badge)
-        self.status_title = SingleLineLabel("检查 GitHub 最新正式版本", "heading", elide=Qt.TextElideMode.ElideRight)
+        self.status_title = SingleLineLabel("检查最新版本", "heading", elide=Qt.TextElideMode.ElideRight)
         top.addWidget(self.status_title, 1)
         self.check_button = button("检查更新", self.start_check, "scan", "refresh", T.ACCENT_TEXT, 14)
         self.check_button.setFixedHeight(30)
         top.addWidget(self.check_button)
         card_layout.addLayout(top)
 
-        self.status_detail = SingleLineLabel(
-            f"当前版本 v{APP_VERSION}  ·  发布仓库：{APP_REPO}", "quiet", elide=Qt.TextElideMode.ElideMiddle,
-        )
+        self.status_detail = SingleLineLabel("", "quiet", elide=Qt.TextElideMode.ElideMiddle)
+        self.status_detail.hide()
         card_layout.addWidget(self.status_detail)
 
         self.notes_box = QPlainTextEdit(readOnly=True)
-        self.notes_box.setMaximumHeight(112)
+        self.notes_box.setMaximumHeight(120)
         self.notes_box.hide()
         card_layout.addWidget(self.notes_box)
 
@@ -735,13 +728,11 @@ class AboutDialog(RoundedDialog):
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 4, 0, 0)
         footer.setSpacing(8)
-        self.repo_button = button("GitHub 主页", lambda: self._open_url(APP_REPO_URL), "", "external", T.INK_SECONDARY, 14)
-        self.releases_button = button("发布页面", lambda: self._open_url(APP_RELEASES_URL), "", "external", T.INK_SECONDARY, 14)
+        self.repo_button = button("GitHub", lambda: self._open_url(APP_REPO_URL), "", "external", T.INK_SECONDARY, 14)
         self.close_button = button("关闭", self.accept)
-        for ctrl in (self.repo_button, self.releases_button, self.close_button):
+        for ctrl in (self.repo_button, self.close_button):
             ctrl.setFixedHeight(34)
         footer.addWidget(self.repo_button)
-        footer.addWidget(self.releases_button)
         footer.addStretch(1)
         footer.addWidget(self.close_button)
         self.body.addLayout(footer)
@@ -749,6 +740,10 @@ class AboutDialog(RoundedDialog):
     def _set_badge(self, text: str, tone: str) -> None:
         self.status_badge.setText(text)
         set_dynamic_property(self.status_badge, "tone", tone)
+
+    def _set_detail(self, text: str) -> None:
+        self.status_detail.set_full_text(text)
+        self.status_detail.setVisible(bool(text))
 
     def _set_primary_style(self, text: str, role: str, icon_name: str = "") -> None:
         self.primary_action_button.setText(text)
@@ -774,87 +769,82 @@ class AboutDialog(RoundedDialog):
         self.action_row.hide()
         self.primary_action_button.show()
         self.primary_action_button.setEnabled(True)
+        self.primary_action_button.setToolTip("")
         self.secondary_action_button.show()
 
         if self._state == "idle":
-            self._set_badge("版本更新", "neutral")
-            self.status_title.set_full_text("点击检查 GitHub 最新正式版本")
-            self.status_detail.set_full_text(f"当前版本 v{APP_VERSION}  ·  发布仓库：{APP_REPO}")
+            self._set_badge("更新", "neutral")
+            self.status_title.set_full_text("检查最新版本")
+            self._set_detail("")
             self.check_button.setText("检查更新")
         elif self._state == "checking":
             self._set_badge("检查中", "info")
-            self.status_title.set_full_text("正在连接 GitHub 获取最新版本…")
-            self.status_detail.set_full_text(f"正在查询 {APP_REPO} 的最新 Release")
+            self.status_title.set_full_text("正在检查更新…")
+            self._set_detail("")
             self.progress_bar.setRange(0, 0)
             self.progress_bar.show()
         elif self._state == "up_to_date" and self._release is not None:
-            self._set_badge("已是最新", "success")
-            self.status_title.set_full_text(f"当前已是最新版本（v{APP_VERSION}）")
-            published = f" · 发布于 {self._release.published_at}" if self._release.published_at else ""
-            self.status_detail.set_full_text(f"GitHub 最新版本：{self._release.tag_name}{published}")
+            self._set_badge("最新", "success")
+            self.status_title.set_full_text("当前已是最新版本")
+            self._set_detail(f"{self._release.tag_name} · {self._release.published_at}" if self._release.published_at else "")
             self.check_button.setText("重新检查")
         elif self._state == "available" and self._release is not None:
-            self._set_badge("有新版本", "info")
-            self.status_title.set_full_text(f"发现新版本 v{self._release.version}")
-            parts = []
-            if self._release.published_at:
-                parts.append(f"发布于 {self._release.published_at}")
-            if self._asset is not None:
-                parts.append(f"{self._asset.name} ({format_size(self._asset.size)})")
-            else:
-                parts.append("请前往 GitHub 发布页选择对应平台安装包")
-            self.status_detail.set_full_text("  ·  ".join(parts))
+            self._set_badge("有更新", "info")
+            self.status_title.set_full_text(f"新版本 v{self._release.version}")
+            size_text = format_size(self._asset.size) if (self._asset is not None and self._asset.size is not None) else ""
+            parts = [part for part in (self._release.published_at, size_text) if part]
+            self._set_detail(" · ".join(parts))
             self.check_button.setText("重新检查")
             cleaned = format_release_notes(self._release.notes)
             if cleaned:
                 self.notes_box.setPlainText(cleaned)
                 self.notes_box.show()
             self.action_row.show()
+            size_suffix = f" ({size_text})" if size_text else ""
             if self._can_apply_portable_update():
-                self._set_primary_style(f"下载并更新 ({format_size(self._asset.size)})", "primary", "download")
+                self._set_primary_style(f"下载并更新{size_suffix}", "primary", "download")
                 if self._host_busy():
                     self.primary_action_button.setEnabled(False)
                     self.primary_action_button.setToolTip("请等待当前扫描或同步完成后再应用更新")
-                else:
-                    self.primary_action_button.setToolTip("")
             elif self._asset is not None:
-                self._set_primary_style(f"下载新版本 ({format_size(self._asset.size)})", "primary", "download")
+                self._set_primary_style(f"下载新版本{size_suffix}", "primary", "download")
             else:
-                self._set_primary_style("前往发布页下载", "primary", "external")
+                self._set_primary_style("前往发布页", "primary", "external")
                 self.secondary_action_button.hide()
         elif self._state == "downloading":
             self._set_badge("下载中", "info")
-            self.status_title.set_full_text(
-                f"正在下载 {self._asset.name}…" if self._asset else "正在下载更新…"
-            )
+            ver = f" v{self._release.version}" if self._release is not None else ""
+            self.status_title.set_full_text(f"正在下载{ver}…")
+            self._set_detail("")
             self.progress_bar.show()
             self.progress_label.show()
             self.action_row.show()
-            self._set_primary_style("取消下载", "")
+            self._set_primary_style("取消", "")
             self.secondary_action_button.hide()
         elif self._state == "downloaded" and self._release is not None:
-            self._set_badge("下载完成", "success")
-            verified = " · SHA-256 校验通过" if (self._asset and self._asset.sha256) else ""
+            self._set_badge("已下载", "success")
+            verified = " · SHA-256 已校验" if (self._asset and self._asset.sha256) else ""
             self.status_title.set_full_text(f"已下载 v{self._release.version}{verified}")
-            self.status_detail.set_full_text(str(self._downloaded_path))
+            self._set_detail(str(self._downloaded_path) if self._downloaded_path else "")
             self.check_button.setText("重新检查")
             self.action_row.show()
-            reveal_label = "在访达中显示" if sys.platform == "darwin" else "打开所在文件夹"
+            reveal_label = "在访达中显示" if sys.platform == "darwin" else "打开文件夹"
             self._set_primary_style(reveal_label, "primary", "folder_open")
         elif self._state == "applied" and self._release is not None:
-            self._set_badge("更新就绪", "success")
-            self.status_title.set_full_text(f"已安装 v{self._release.version}，重启软件后生效")
-            self.status_detail.set_full_text("已原子写入免安装程序目录，现有运行环境与配置不受影响。")
+            self._set_badge("已就绪", "success")
+            self.status_title.set_full_text(f"已安装 v{self._release.version}，重启生效")
+            self._set_detail("")
             self.check_button.setText("重新检查")
             self.action_row.show()
-            self._set_primary_style("立即重启生效", "primary", "refresh")
+            self._set_primary_style("立即重启", "primary", "refresh")
             if self._host_busy():
                 self.primary_action_button.setEnabled(False)
                 self.primary_action_button.setToolTip("请等待当前扫描或同步完成后再重启")
             self.secondary_action_button.hide()
         elif self._state == "error":
-            self._set_badge("操作失败", "danger")
+            self._set_badge("失败", "danger")
             self.check_button.setText("重试")
+            self.status_detail.setVisible(bool(self.status_detail.full_text))
             self.action_row.show()
             self.primary_action_button.hide()
             self.secondary_action_button.show()
